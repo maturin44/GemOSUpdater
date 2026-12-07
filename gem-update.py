@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Game Bub Core Manager (Point-and-Click GUI)
+Game Bub Core Manager (Point-and-Click GUI & CLI)
 Place this script or its built .exe in the root directory of your microSD card.
 Manages cores inside ./cores/<CoreId>/ using https://cores.gamebub.net/
 """
@@ -12,6 +12,7 @@ import datetime
 import html.parser
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -23,10 +24,23 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DIRECTORY_URL = "https://cores.gamebub.net/"
-USER_AGENT = "GameBubCoreManager/2.4 (+https://cores.gamebub.net/)"
+USER_AGENT = "GameBubCoreManager/2.5 (+https://cores.gamebub.net/)"
+MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024  # 128 MiB safety cap
+ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz", ".tar", ".7z")
+
+_CORE_ID_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CORE_ID_FIND_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)\b")
+_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_DATE_FULL_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_VERSION_FULL_RE = re.compile(r"v?\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._-]+)?")
+_CONTENT_DISP_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
+_HTML_ARCHIVE_HREF_RE = re.compile(
+    r"""href=["']([^"']+(?:\.zip|\.tar\.gz|\.tgz|\.7z)[^"']*)["']""",
+    re.IGNORECASE,
+)
 
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = Path(sys.executable).resolve().parent
@@ -155,15 +169,41 @@ class _TableAndLinkParser(html.parser.HTMLParser):
             self.current_cell_parts.append(data)
 
 
+def is_valid_core_id(core_id: str) -> bool:
+    """Validates that a core_id is a safe single path segment (no traversal)."""
+    if not core_id or ".." in core_id or "/" in core_id or "\\" in core_id:
+        return False
+    return bool(_CORE_ID_VALID_RE.fullmatch(core_id))
+
+
+def _split_version(version_str: str) -> tuple[tuple[int, ...], str]:
+    """Splits a version string into (numeric_core_tuple, prerelease_tag)."""
+    cleaned = (version_str or "").strip().lstrip("vV")
+    # Strip build metadata (+...)
+    cleaned = cleaned.split("+", 1)[0]
+    if "-" in cleaned:
+        core_part, pre_part = cleaned.split("-", 1)
+    else:
+        core_part, pre_part = cleaned, ""
+    nums = [int(n) for n in re.findall(r"\d+", core_part)]
+    return (tuple(nums) if nums else (0,)), pre_part.lower()
+
+
 def parse_version_tuple(version_str: str) -> tuple[int, ...]:
-    nums = [int(n) for n in re.findall(r"\d+", version_str or "")]
-    return tuple(nums) if nums else (0,)
+    nums, _ = _split_version(version_str)
+    return nums
+
+
+def _normalize_version_pair(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Pads shorter numeric version tuples with trailing zeros (so 1.2 == 1.2.0)."""
+    max_len = max(len(a), len(b))
+    return a + (0,) * (max_len - len(a)), b + (0,) * (max_len - len(b))
 
 
 def parse_date_obj(date_str: str) -> datetime.date | None:
     if not date_str:
         return None
-    m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", date_str)
+    m = _DATE_RE.search(date_str)
     if not m:
         return None
     try:
@@ -173,12 +213,18 @@ def parse_date_obj(date_str: str) -> datetime.date | None:
 
 
 def is_remote_newer(remote: RemoteCore, local: InstalledCore) -> bool:
-    r_ver = parse_version_tuple(remote.version)
-    l_ver = parse_version_tuple(local.version)
+    r_raw_nums, r_pre = _split_version(remote.version)
+    l_raw_nums, l_pre = _split_version(local.version)
+    r_ver, l_ver = _normalize_version_pair(r_raw_nums, l_raw_nums)
     if r_ver != l_ver:
         return r_ver > l_ver
-    if remote.version and local.version and remote.version != local.version:
-        return remote.version > local.version
+    if r_pre != l_pre:
+        # Final release (empty prerelease) is newer than any prerelease
+        if not r_pre:
+            return True
+        if not l_pre:
+            return False
+        return r_pre > l_pre
     r_date = parse_date_obj(remote.updated_date)
     l_date = parse_date_obj(local.updated_date)
     if r_date and l_date and r_date != l_date:
@@ -186,19 +232,38 @@ def is_remote_newer(remote: RemoteCore, local: InstalledCore) -> bool:
     return False
 
 
+def _validate_http_url(url: str) -> None:
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise RuntimeError(f"Unsupported URL scheme: {scheme or '<empty>'}")
+
+
 def fetch_url_bytes_and_name(url: str, timeout: int = 25) -> tuple[bytes, str, str]:
-    """Downloads URL content and returns (bytes, final_url, suggested_filename)."""
+    """Downloads URL content (bounded to MAX_DOWNLOAD_BYTES) and returns (bytes, final_url, safe_filename)."""
+    _validate_http_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         final_url = resp.geturl() or url
+        _validate_http_url(final_url)
         disposition = resp.headers.get("Content-Disposition", "")
         fname = ""
-        m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', disposition, re.IGNORECASE)
+        m = _CONTENT_DISP_RE.search(disposition)
         if m:
-            fname = urllib.parse.unquote(m.group(1)).strip()
+            fname = Path(urllib.parse.unquote(m.group(1)).strip()).name
         if not fname:
             fname = Path(urllib.parse.urlparse(final_url).path).name
-        return resp.read(), final_url, fname
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise RuntimeError(f"Download exceeded {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MiB limit")
+            chunks.append(chunk)
+        return b"".join(chunks), final_url, fname
 
 
 def fetch_url_bytes(url: str, timeout: int = 20) -> bytes:
@@ -216,22 +281,23 @@ def _extract_cores_from_json_blob(data: Any) -> list[RemoteCore]:
         if not isinstance(item, dict):
             continue
         core_id = str(item.get("id") or item.get("core_id") or item.get("slug") or "").strip()
+        if not is_valid_core_id(core_id):
+            continue
         name = str(item.get("name") or item.get("title") or core_id).strip()
         author = str(item.get("author") or "").strip()
         version = str(item.get("version") or "0.0.0").strip()
         updated = str(item.get("date") or item.get("updated") or item.get("updated_at") or "").strip()
         desc = str(item.get("description") or "").strip()
         dl = item.get("download_url") or item.get("url") or item.get("zip_url")
-        if core_id:
-            results.append(RemoteCore(
-                core_id=core_id,
-                name=name,
-                author=author,
-                version=version,
-                updated_date=updated,
-                description=desc or "FPGA core for Game Bub.",
-                download_url=str(dl) if dl else None,
-            ))
+        results.append(RemoteCore(
+            core_id=core_id,
+            name=name,
+            author=author,
+            version=version,
+            updated_date=updated,
+            description=desc or "FPGA core for Game Bub.",
+            download_url=str(dl) if dl else None,
+        ))
     return results
 
 
@@ -285,10 +351,9 @@ def _pick_download_link(row_links: list[str]) -> str | None:
     """Chooses the best archive or download link from a table row."""
     if not row_links:
         return None
-    archive_exts = (".zip", ".tar.gz", ".tgz", ".tar", ".7z")
     for lnk in row_links:
         lower_path = urllib.parse.urlparse(lnk).path.lower()
-        if lower_path.endswith(archive_exts):
+        if lower_path.endswith(ARCHIVE_EXTS):
             return lnk
     for lnk in row_links:
         low = lnk.lower()
@@ -297,27 +362,22 @@ def _pick_download_link(row_links: list[str]) -> str | None:
     return row_links[0]
 
 
-def fetch_remote_cores() -> list[RemoteCore]:
-    """Fetches and parses cores from https://cores.gamebub.net/."""
-    raw = fetch_url_bytes(DIRECTORY_URL)
-    text = raw.decode("utf-8", errors="replace")
-
+def parse_remote_directory(text: str, base_url: str = DIRECTORY_URL) -> list[RemoteCore]:
+    """Parses cores from raw JSON or HTML directory text."""
     stripped = text.lstrip()
     if stripped.startswith("{") or stripped.startswith("["):
         try:
             parsed_json = json.loads(stripped)
             cores = _extract_cores_from_json_blob(parsed_json)
             if cores:
-                return cores
+                return sorted(cores, key=lambda c: c.name.lower())
         except json.JSONDecodeError:
             pass
 
-    parser = _TableAndLinkParser(DIRECTORY_URL)
+    parser = _TableAndLinkParser(base_url)
     parser.feed(text)
 
     cores_by_id: dict[str, RemoteCore] = {}
-    core_id_pattern = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)\b")
-
     for row in parser.rows:
         cells = [c["text"] for c in row]
         row_links = [lnk for c in row for lnk in c["links"]]
@@ -328,7 +388,7 @@ def fetch_remote_cores() -> list[RemoteCore]:
             continue
 
         id_match = None
-        for m in core_id_pattern.finditer(joined):
+        for m in _CORE_ID_FIND_RE.finditer(joined):
             candidate = m.group(1)
             left, right = candidate.split(".", 1)
             if left and right and not right.isdigit():
@@ -341,6 +401,9 @@ def fetch_remote_cores() -> list[RemoteCore]:
             continue
 
         core_id = id_match.group(1)
+        if not is_valid_core_id(core_id):
+            continue
+
         first_cell = row[0] if row else {"text": core_id, "lines": [core_id]}
         name, description = _split_title_and_description_from_lines(
             first_cell.get("lines", []),
@@ -355,14 +418,14 @@ def fetch_remote_cores() -> list[RemoteCore]:
             c_clean = cell.strip()
             if not c_clean or c_clean == core_id:
                 continue
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", c_clean):
+            if _DATE_FULL_RE.fullmatch(c_clean):
                 updated_date = c_clean
-            elif re.fullmatch(r"v?\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._-]+)?", c_clean) and not version:
-                version = c_clean.lstrip("v")
+            elif _VERSION_FULL_RE.fullmatch(c_clean) and not version:
+                version = c_clean.lstrip("vV")
             elif idx == 1 and not re.search(r"\d", c_clean):
                 author = c_clean
             elif len(c_clean) <= 24 and not re.search(r"\s{2,}", c_clean) and not version and re.search(r"\d", c_clean):
-                version = c_clean.lstrip("v")
+                version = c_clean.lstrip("vV")
 
         dl_url = _pick_download_link(row_links)
 
@@ -389,6 +452,12 @@ def fetch_remote_cores() -> list[RemoteCore]:
     return sorted(cores_by_id.values(), key=lambda c: c.name.lower())
 
 
+def fetch_remote_cores() -> list[RemoteCore]:
+    """Fetches and parses cores from https://cores.gamebub.net/."""
+    raw = fetch_url_bytes(DIRECTORY_URL)
+    return parse_remote_directory(raw.decode("utf-8", errors="replace"), DIRECTORY_URL)
+
+
 def load_local_state() -> dict[str, dict[str, str]]:
     if not STATE_FILE.exists():
         return {}
@@ -400,7 +469,9 @@ def load_local_state() -> dict[str, dict[str, str]]:
 
 
 def save_local_state(state: dict[str, dict[str, str]]) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_path = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp_path, STATE_FILE)
 
 
 def scan_installed_cores() -> dict[str, InstalledCore]:
@@ -410,7 +481,7 @@ def scan_installed_cores() -> dict[str, InstalledCore]:
 
     state = load_local_state()
     for entry in sorted(CORES_DIR.iterdir()):
-        if not entry.is_dir():
+        if not entry.is_dir() or entry.name.startswith(".tmp_"):
             continue
 
         core_id = entry.name
@@ -431,13 +502,16 @@ def scan_installed_cores() -> dict[str, InstalledCore]:
             except (json.JSONDecodeError, OSError):
                 pass
 
-        if core_id in state:
+        if core_id in state and isinstance(state[core_id], dict):
             if not version:
                 version = str(state[core_id].get("version") or "")
             updated_date = str(state[core_id].get("updated_date") or "")
 
         if not updated_date:
-            updated_date = datetime.date.fromtimestamp(entry.stat().st_mtime).isoformat()
+            try:
+                updated_date = datetime.date.fromtimestamp(entry.stat().st_mtime).isoformat()
+            except OSError:
+                updated_date = ""
 
         installed[core_id] = InstalledCore(
             core_id=core_id,
@@ -508,20 +582,28 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for member in zf.infolist():
-            target = (dest_dir / member.filename).resolve()
-            if not str(target).startswith(str(dest_resolved)):
+            # Reject symlinks encoded in Unix external_attr (0o120000)
+            unix_mode = member.external_attr >> 16
+            if (unix_mode & 0o170000) == 0o120000:
+                raise RuntimeError(f"Unsafe symlink in zip archive: {member.filename}")
+            target = (dest_resolved / member.filename).resolve()
+            if not target.is_relative_to(dest_resolved):
                 raise RuntimeError(f"Unsafe path in archive: {member.filename}")
-        zf.extractall(dest_dir)
+        zf.extractall(dest_resolved)
 
 
 def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
     with tarfile.open(tar_path, "r:*") as tf:
-        for member in tf.getmembers():
-            target = (dest_dir / member.name).resolve()
-            if not str(target).startswith(str(dest_resolved)):
+        members = tf.getmembers()
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise RuntimeError(f"Unsafe special entry in tar archive: {member.name}")
+            target = (dest_resolved / member.name).resolve()
+            if not target.is_relative_to(dest_resolved):
                 raise RuntimeError(f"Unsafe path in archive: {member.name}")
-        tf.extractall(dest_dir)
+        for member in members:
+            tf.extract(member, dest_resolved, set_attrs=False)
 
 
 def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
@@ -548,22 +630,52 @@ def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
     return current
 
 
+def _replace_dir_atomically(source_root: Path, target_dir: Path) -> None:
+    """Replaces target_dir with source_root safely, restoring the previous directory on error."""
+    backup_dir = target_dir.parent / f".tmp_backup_{target_dir.name}"
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+
+    had_existing = target_dir.exists()
+    if had_existing:
+        shutil.move(str(target_dir), str(backup_dir))
+
+    try:
+        shutil.copytree(source_root, target_dir)
+    except Exception:
+        if target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+        if had_existing and backup_dir.exists():
+            shutil.move(str(backup_dir), str(target_dir))
+        raise
+    else:
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def _extract_download_url_from_html(html_bytes: bytes, base_url: str) -> str | None:
     """If a link pointed to a webpage instead of a direct archive, look for an archive link on that page."""
     text = html_bytes.decode("utf-8", errors="replace")
     parser = _TableAndLinkParser(base_url)
     parser.feed(text)
-    archive_exts = (".zip", ".tar.gz", ".tgz", ".tar", ".7z")
     for lnk in parser.all_links:
-        if urllib.parse.urlparse(lnk).path.lower().endswith(archive_exts):
+        if urllib.parse.urlparse(lnk).path.lower().endswith(ARCHIVE_EXTS):
             return lnk
-    for m in re.finditer(r"""href=["']([^"']+(?:\.zip|\.tar\.gz|\.tgz|\.7z)[^"']*)["']""", text, re.IGNORECASE):
+    for m in _HTML_ARCHIVE_HREF_RE.finditer(text):
         return urllib.parse.urljoin(base_url, m.group(1))
     return None
 
 
-def install_or_update_core(remote: RemoteCore, existing: InstalledCore | None, log_fn=print) -> bool:
-    """Downloads the original archive, extracts it, and places the core folder in ./cores/<core_id>/."""
+def install_or_update_core(
+    remote: RemoteCore,
+    existing: InstalledCore | None,
+    log_fn: Callable[[str], None] = print,
+) -> bool:
+    """Downloads the original archive, extracts it safely, and places the core folder in ./cores/<core_id>/."""
+    if not is_valid_core_id(remote.core_id):
+        log_fn(f"[ERR] Invalid core ID '{remote.core_id}'; refusing to install.")
+        return False
+
     CORES_DIR.mkdir(parents=True, exist_ok=True)
     target_dir = CORES_DIR / remote.core_id
 
@@ -595,23 +707,25 @@ def install_or_update_core(remote: RemoteCore, existing: InstalledCore | None, l
         tmp_archive.write_bytes(archive_bytes)
         lower_name = (suggested_name or urllib.parse.urlparse(final_url).path).lower()
 
-        if zipfile.is_zipfile(tmp_archive) or lower_name.endswith(".zip"):
-            _safe_extract_zip(tmp_archive, staging_dir)
+        is_zip = zipfile.is_zipfile(tmp_archive) or lower_name.endswith(".zip")
+        is_tar = (
+            not is_zip
+            and (archive_bytes.startswith(b"\x1f\x8b") or lower_name.endswith((".tar.gz", ".tgz", ".tar")))
+        )
+
+        if is_zip or is_tar:
+            if is_zip:
+                _safe_extract_zip(tmp_archive, staging_dir)
+            else:
+                _safe_extract_tar(tmp_archive, staging_dir)
             source_root = _resolve_extracted_core_root(staging_dir, remote.core_id)
-            if target_dir.exists():
-                shutil.rmtree(target_dir)
-            shutil.copytree(source_root, target_dir)
-        elif archive_bytes.startswith(b"\x1f\x8b") or lower_name.endswith((".tar.gz", ".tgz", ".tar")):
-            _safe_extract_tar(tmp_archive, staging_dir)
-            source_root = _resolve_extracted_core_root(staging_dir, remote.core_id)
-            if target_dir.exists():
-                shutil.rmtree(target_dir)
-            shutil.copytree(source_root, target_dir)
+            _replace_dir_atomically(source_root, target_dir)
         else:
             target_dir.mkdir(parents=True, exist_ok=True)
-            filename = suggested_name or Path(urllib.parse.urlparse(final_url).path).name or "core.bin"
-            shutil.copy2(tmp_archive, target_dir / filename)
-            log_fn(f"[!] Downloaded single file '{filename}' into folder {target_dir}")
+            raw_name = suggested_name or Path(urllib.parse.urlparse(final_url).path).name or "core.bin"
+            safe_name = Path(raw_name).name or "core.bin"
+            shutil.copy2(tmp_archive, target_dir / safe_name)
+            log_fn(f"[!] Downloaded single file '{safe_name}' into folder {target_dir}")
 
         state = load_local_state()
         state[remote.core_id] = {
@@ -619,31 +733,38 @@ def install_or_update_core(remote: RemoteCore, existing: InstalledCore | None, l
             "updated_date": remote.updated_date or datetime.date.today().isoformat(),
         }
         save_local_state(state)
-        log_fn(f"[OK] Extracted {remote.core_id} -> {target_dir}")
+        log_fn(f"[OK] Installed {remote.core_id} -> {target_dir}")
         return True
 
     except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, zipfile.BadZipFile, tarfile.TarError) as exc:
         log_fn(f"[ERR] Failed {remote.core_id}: {exc}")
         return False
     finally:
-        if tmp_archive.exists():
-            tmp_archive.unlink(missing_ok=True)
+        tmp_archive.unlink(missing_ok=True)
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def remove_core_direct(core_id: str, installed: dict[str, InstalledCore], log_fn=print) -> bool:
+def remove_core_direct(
+    core_id: str,
+    installed: dict[str, InstalledCore],
+    log_fn: Callable[[str], None] = print,
+) -> bool:
     core = installed.get(core_id)
     if not core or not core.path.exists():
         log_fn(f"[!] Core '{core_id}' is not installed.")
         return False
 
-    shutil.rmtree(core.path)
-    state = load_local_state()
-    state.pop(core_id, None)
-    save_local_state(state)
-    log_fn(f"[OK] Removed {core_id}.")
-    return True
+    try:
+        shutil.rmtree(core.path)
+        state = load_local_state()
+        state.pop(core_id, None)
+        save_local_state(state)
+        log_fn(f"[OK] Removed {core_id}.")
+        return True
+    except OSError as exc:
+        log_fn(f"[ERR] Could not remove {core_id}: {exc}")
+        return False
 
 
 def launch_gui() -> None:
@@ -678,8 +799,11 @@ def launch_gui() -> None:
     all_items: list[CoreItem] = []
     selected_ids: set[str] = set()
     check_vars: dict[str, tk.BooleanVar] = {}
+    card_registry: dict[str, tuple[tk.Frame, list[tk.Widget]]] = {}
     last_canvas_width = 0
     busy = False
+    search_debounce_id: str | None = None
+    resize_debounce_id: str | None = None
 
     title_font_family = "Segoe UI" if "Segoe UI" in tkfont.families() else "TkDefaultFont"
 
@@ -707,11 +831,11 @@ def launch_gui() -> None:
 
     tk.Label(filter_row, text="Search:", bg=bg_main, fg=text_dark, font=("TkDefaultFont", 10)).pack(side="left")
     search_var = tk.StringVar()
-    search_entry = ttk.Entry(filter_row, textvariable=search_var, width=28)
+    search_entry = ttk.Entry(filter_row, textvariable=search_var, width=26)
     search_entry.pack(side="left", padx=(6, 12))
 
     status_filter_var = tk.StringVar(value="All")
-    for label in ("All", "Update Ready", "Not Installed", "Up to Date"):
+    for label in ("All", "Update Ready", "Not Installed", "Up to Date", "Local Only"):
         ttk.Radiobutton(
             filter_row,
             text=label,
@@ -736,41 +860,108 @@ def launch_gui() -> None:
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
+    bottom_area = tk.Frame(root, bg=bg_main, padx=16, pady=10)
+    bottom_area.pack(fill="x", side="bottom")
+
+    btn_row = tk.Frame(bottom_area, bg=bg_main)
+    btn_row.pack(fill="x", pady=(0, 8))
+
+    install_btn = ttk.Button(btn_row, text="Install / Update Selected")
+    install_btn.pack(side="left", padx=(0, 8))
+
+    mark_upd_btn = ttk.Button(btn_row, text="Select All Updates")
+    mark_upd_btn.pack(side="left", padx=(0, 8))
+
+    clear_btn = ttk.Button(btn_row, text="Clear Selection")
+    clear_btn.pack(side="left", padx=(0, 8))
+
+    remove_btn = ttk.Button(btn_row, text="Remove Selected")
+    remove_btn.pack(side="left", padx=(0, 8))
+
+    refresh_btn = ttk.Button(btn_row, text="Refresh Directory")
+    refresh_btn.pack(side="right")
+
+    log_box = scrolledtext.ScrolledText(bottom_area, height=5, font=("TkDefaultFont", 9), state="disabled")
+    log_box.pack(fill="x")
+
     def _on_container_configure(_event=None) -> None:
         canvas.configure(scrollregion=canvas.bbox("all"))
 
     def _on_canvas_configure(event) -> None:
-        nonlocal last_canvas_width
+        nonlocal last_canvas_width, resize_debounce_id
         canvas.itemconfig(cards_window, width=event.width)
-        if event.width != last_canvas_width:
+        if abs(event.width - last_canvas_width) >= 8:
             last_canvas_width = event.width
-            render_cards(width_hint=event.width)
+            if resize_debounce_id is not None:
+                root.after_cancel(resize_debounce_id)
+            resize_debounce_id = root.after(100, lambda w=event.width: render_cards(width_hint=w))
 
     cards_container.bind("<Configure>", _on_container_configure)
     canvas.bind("<Configure>", _on_canvas_configure)
 
+    def _widget_inside(widget: tk.Widget | None, ancestor: tk.Widget) -> bool:
+        while widget is not None:
+            if widget == ancestor:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
     def _on_mousewheel(event) -> None:
+        # Let the log ScrolledText handle its own mousewheel scrolling
+        if _widget_inside(getattr(event, "widget", None), log_box):
+            return
         if getattr(event, "num", None) == 4:
             canvas.yview_scroll(-3, "units")
         elif getattr(event, "num", None) == 5:
             canvas.yview_scroll(3, "units")
-        else:
-            delta = int(-1 * (event.delta / 120)) if event.delta else 0
-            if delta:
-                canvas.yview_scroll(delta, "units")
+        elif event.delta:
+            # Windows sends multiples of 120; macOS sends small signed integers (±1..±5)
+            if abs(event.delta) >= 120:
+                step = int(-1 * (event.delta / 120))
+            else:
+                step = -1 if event.delta > 0 else 1
+            if step:
+                canvas.yview_scroll(step, "units")
 
-    canvas.bind_all("<MouseWheel>", _on_mousewheel)
-    canvas.bind_all("<Button-4>", _on_mousewheel)
-    canvas.bind_all("<Button-5>", _on_mousewheel)
+    root.bind_all("<MouseWheel>", _on_mousewheel)
+    root.bind_all("<Button-4>", _on_mousewheel)
+    root.bind_all("<Button-5>", _on_mousewheel)
+
+    def _update_count_label(visible_count: int | None = None) -> None:
+        vis = visible_count if visible_count is not None else len(filtered_items())
+        count_label.config(text=f"Showing {vis} cores  |  {len(selected_ids)} selected")
+
+    def _apply_card_style(core_id: str) -> None:
+        entry = card_registry.get(core_id)
+        if not entry:
+            return
+        card, widgets = entry
+        is_sel = core_id in selected_ids
+        bg = card_selected if is_sel else card_bg
+        card.configure(
+            bg=bg,
+            highlightbackground=accent_blue if is_sel else card_border,
+            highlightthickness=2 if is_sel else 1,
+        )
+        for w in widgets:
+            if isinstance(w, tk.Checkbutton):
+                w.configure(bg=bg, activebackground=bg)
+            else:
+                w.configure(bg=bg)
+
+    def set_core_selected(core_id: str, selected: bool) -> None:
+        if selected:
+            selected_ids.add(core_id)
+        else:
+            selected_ids.discard(core_id)
+        var = check_vars.get(core_id)
+        if var is not None:
+            var.set(selected)
+        _apply_card_style(core_id)
+        _update_count_label()
 
     def toggle_core(core_id: str) -> None:
-        if core_id in selected_ids:
-            selected_ids.remove(core_id)
-        else:
-            selected_ids.add(core_id)
-        if core_id in check_vars:
-            check_vars[core_id].set(core_id in selected_ids)
-        render_cards()
+        set_core_selected(core_id, core_id not in selected_ids)
 
     def filtered_items() -> list[CoreItem]:
         q = search_var.get().strip().lower()
@@ -790,11 +981,12 @@ def launch_gui() -> None:
         return result
 
     def render_cards(width_hint: int | None = None) -> None:
+        card_registry.clear()
         for child in cards_container.winfo_children():
             child.destroy()
 
         visible = filtered_items()
-        count_label.config(text=f"Showing {len(visible)} cores  |  {len(selected_ids)} selected")
+        _update_count_label(len(visible))
 
         if not visible:
             empty_lbl = tk.Label(
@@ -843,7 +1035,7 @@ def launch_gui() -> None:
                 variable=var,
                 bg=bg,
                 activebackground=bg,
-                command=lambda cid=item.core_id: toggle_core(cid),
+                command=lambda cid=item.core_id, v=var: set_core_selected(cid, v.get()),
             )
             cb.pack(side="left", padx=(0, 6))
 
@@ -888,61 +1080,54 @@ def launch_gui() -> None:
             elif item.status == "Local Only":
                 status_color = accent_blue
 
-            tk.Label(
+            status_lbl = tk.Label(
                 right_col,
                 text=item.status,
                 bg=bg,
                 fg=status_color,
                 font=("TkDefaultFont", 9, "bold"),
                 anchor="e",
-            ).pack(anchor="e")
+            )
+            status_lbl.pack(anchor="e")
 
-            tk.Label(
+            ver_lbl = tk.Label(
                 right_col,
                 text=f"Inst: {item.installed_ver}  •  Latest: {item.remote_ver}",
                 bg=bg,
                 fg=text_dark,
                 font=("TkDefaultFont", 9),
                 anchor="e",
-            ).pack(anchor="e", pady=(2, 0))
+            )
+            ver_lbl.pack(anchor="e", pady=(2, 0))
 
-            tk.Label(
+            date_lbl = tk.Label(
                 right_col,
                 text=f"Updated: {item.updated_date or '-'}",
                 bg=bg,
                 fg=text_muted,
                 font=("TkDefaultFont", 8),
                 anchor="e",
-            ).pack(anchor="e")
+            )
+            date_lbl.pack(anchor="e")
 
-            for w in (card, left_col, top_line, title_lbl, id_lbl, desc_lbl, right_col):
+            styled_widgets: list[tk.Widget] = [
+                left_col, top_line, cb, title_lbl, id_lbl, desc_lbl,
+                right_col, status_lbl, ver_lbl, date_lbl,
+            ]
+            card_registry[item.core_id] = (card, styled_widgets)
+
+            clickable_widgets = [card, left_col, top_line, title_lbl, id_lbl, desc_lbl,
+                                 right_col, status_lbl, ver_lbl, date_lbl]
+            for w in clickable_widgets:
                 w.bind("<Button-1>", lambda _e, cid=item.core_id: toggle_core(cid))
 
-    search_var.trace_add("write", lambda *_args: render_cards())
+    def _on_search_change(*_args) -> None:
+        nonlocal search_debounce_id
+        if search_debounce_id is not None:
+            root.after_cancel(search_debounce_id)
+        search_debounce_id = root.after(120, render_cards)
 
-    bottom_area = tk.Frame(root, bg=bg_main, padx=16, pady=10)
-    bottom_area.pack(fill="x", side="bottom")
-
-    btn_row = tk.Frame(bottom_area, bg=bg_main)
-    btn_row.pack(fill="x", pady=(0, 8))
-
-    install_btn = ttk.Button(btn_row, text="Install / Update Selected")
-    install_btn.pack(side="left", padx=(0, 8))
-
-    mark_upd_btn = ttk.Button(btn_row, text="Select All Updates")
-    mark_upd_btn.pack(side="left", padx=(0, 8))
-
-    clear_btn = ttk.Button(btn_row, text="Clear Selection")
-    clear_btn.pack(side="left", padx=(0, 8))
-
-    remove_btn = ttk.Button(btn_row, text="Remove Selected")
-    remove_btn.pack(side="left", padx=(0, 8))
-
-    refresh_btn = ttk.Button(btn_row, text="Refresh Directory")
-    refresh_btn.pack(side="right")
-
-    log_box = scrolledtext.ScrolledText(bottom_area, height=5, font=("TkDefaultFont", 9), state="disabled")
-    log_box.pack(fill="x")
+    search_var.trace_add("write", _on_search_change)
 
     def append_log(msg: str) -> None:
         def _write() -> None:
@@ -963,7 +1148,7 @@ def launch_gui() -> None:
         if busy:
             return
         set_busy(True)
-        append_log("Fetching core list from https://cores.gamebub.net/...")
+        append_log(f"Fetching core list from {DIRECTORY_URL}...")
 
         def _worker() -> None:
             try:
@@ -993,18 +1178,17 @@ def launch_gui() -> None:
         updates = [i.core_id for i in filtered_items() if i.needs_update]
         if not updates:
             updates = [i.core_id for i in all_items if i.needs_update]
-        selected_ids.update(updates)
-        render_cards()
+        for cid in updates:
+            set_core_selected(cid, True)
         append_log(f"Selected {len(updates)} core(s) with updates.")
 
     def on_clear_selection() -> None:
         if busy:
             return
-        selected_ids.clear()
-        render_cards()
+        for cid in list(selected_ids):
+            set_core_selected(cid, False)
 
     def on_install_selected() -> None:
-        nonlocal all_items
         if busy:
             return
         chosen = [i for i in all_items if i.core_id in selected_ids]
@@ -1013,18 +1197,21 @@ def launch_gui() -> None:
             return
 
         set_busy(True)
-        chosen_ids = [i.core_id for i in chosen]
         previous_remotes = [i.remote for i in all_items if i.remote]
 
         def _worker() -> None:
             installed_now = scan_installed_cores()
             succeeded_ids: list[str] = []
+            failed_ids: list[str] = []
             for item in chosen:
                 if not item.remote:
                     append_log(f"[!] '{item.core_id}' is local-only and not listed on cores.gamebub.net.")
+                    failed_ids.append(item.core_id)
                     continue
                 if install_or_update_core(item.remote, installed_now.get(item.core_id), log_fn=append_log):
                     succeeded_ids.append(item.core_id)
+                else:
+                    failed_ids.append(item.core_id)
 
             try:
                 remotes = fetch_remote_cores()
@@ -1041,17 +1228,22 @@ def launch_gui() -> None:
                     selected_ids.discard(cid)
                 render_cards()
                 set_busy(False)
-                messagebox.showinfo(
-                    "Done",
-                    f"Finished processing {len(chosen_ids)} selected core(s).",
-                )
+                if failed_ids:
+                    messagebox.showwarning(
+                        "Completed with Errors",
+                        f"Installed/updated {len(succeeded_ids)} core(s); {len(failed_ids)} failed. See log for details.",
+                    )
+                else:
+                    messagebox.showinfo(
+                        "Done",
+                        f"Successfully installed/updated {len(succeeded_ids)} core(s).",
+                    )
 
             root.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def on_remove_selected() -> None:
-        nonlocal all_items
         if busy:
             return
         installed_now = scan_installed_cores()
@@ -1068,13 +1260,28 @@ def launch_gui() -> None:
         if not ok:
             return
 
-        for item in removable:
-            remove_core_direct(item.core_id, installed_now, log_fn=append_log)
-            selected_ids.discard(item.core_id)
+        set_busy(True)
+        existing_remotes = [i.remote for i in all_items if i.remote]
 
-        updated_installed = scan_installed_cores()
-        all_items = build_core_items([i.remote for i in all_items if i.remote], updated_installed)
-        render_cards()
+        def _worker() -> None:
+            removed_ids: list[str] = []
+            for item in removable:
+                if remove_core_direct(item.core_id, installed_now, log_fn=append_log):
+                    removed_ids.append(item.core_id)
+            updated_installed = scan_installed_cores()
+            updated_items = build_core_items(existing_remotes, updated_installed)
+
+            def _done() -> None:
+                nonlocal all_items
+                all_items = updated_items
+                for cid in removed_ids:
+                    selected_ids.discard(cid)
+                render_cards()
+                set_busy(False)
+
+            root.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     install_btn.configure(command=on_install_selected)
     mark_upd_btn.configure(command=on_select_updates)
@@ -1092,17 +1299,23 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.update_all:
-        print("Fetching core directory from https://cores.gamebub.net/...")
-        remotes = fetch_remote_cores()
+        print(f"Fetching core directory from {DIRECTORY_URL}...")
+        try:
+            remotes = fetch_remote_cores()
+        except Exception as exc:
+            print(f"[ERR] Could not fetch core directory: {exc}")
+            return 1
         installed = scan_installed_cores()
         items = build_core_items(remotes, installed)
         updates = [i for i in items if i.needs_update and i.remote]
         if not updates:
             print("All installed cores are up to date.")
             return 0
+        failures = 0
         for item in updates:
-            install_or_update_core(item.remote, item.installed)
-        return 0
+            if not install_or_update_core(item.remote, item.installed):
+                failures += 1
+        return 1 if failures else 0
 
     try:
         launch_gui()

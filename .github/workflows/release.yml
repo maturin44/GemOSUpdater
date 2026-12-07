@@ -31,13 +31,22 @@ jobs:
       - name: Run unit tests
         run: python -m unittest -v test_gem_update.py
 
+      - name: Read application version
+        id: version
+        shell: pwsh
+        run: |
+          $ver = (python -c "import pathlib, re; m = re.search(r'^__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]', pathlib.Path('gem-update.py').read_text(encoding='utf-8'), re.M); assert m, '__version__ not found'; print(m.group(1))").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $ver) { exit 1 }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Detected GemOSUpdater version: $ver"
+
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
 
       - name: Build GemOSUpdater.exe
         run: pyinstaller --noconfirm --onefile --windowed --name GemOSUpdater gem-update.py
 
-      - name: Verify build output
+      - name: Verify build output and copy to repo root
         shell: pwsh
         run: |
           $exe = "dist/GemOSUpdater.exe"
@@ -45,24 +54,50 @@ jobs:
             Write-Error "Expected $exe to exist after PyInstaller build."
             exit 1
           }
-          $item = Get-Item $exe
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          Copy-Item -Force $exe "GemOSUpdater.exe"
+          $item = Get-Item "GemOSUpdater.exe"
+          $hash = (Get-FileHash "GemOSUpdater.exe" -Algorithm SHA256).Hash
           Write-Host "Built $($item.FullName) ($($item.Length) bytes, SHA256=$hash)"
+
+      - name: Commit updated GemOSUpdater.exe to repository root
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          git add GemOSUpdater.exe
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            $srcShort = $env:GITHUB_SHA.Substring(0, 7)
+            git commit -m "chore: update GemOSUpdater.exe for v$ver ($srcShort) [skip ci]"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push origin "HEAD:$env:GITHUB_REF"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "GemOSUpdater.exe at repository root is already up to date."
+          }
 
       - name: Create GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $date = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd")
-          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $tag = "v$date-$shortSha"
+          $ver = "${{ steps.version.outputs.version }}"
+          $releaseSha = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $shortSha = $releaseSha.Substring(0, 7)
+          $tag = "v$ver"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            $tag = "$tag-r$env:GITHUB_RUN_NUMBER"
+            $tag = "v$ver-$shortSha"
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $tag = "$tag-r$env:GITHUB_RUN_NUMBER"
+            }
           }
-          gh release create $tag "dist/GemOSUpdater.exe" `
-            --target $env:GITHUB_SHA `
+          gh release create $tag "GemOSUpdater.exe" `
+            --target $releaseSha `
             --title "GemOSUpdater $tag" `
             --generate-notes `
             --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

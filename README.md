@@ -6,7 +6,7 @@ Point-and-click desktop updater for Game Bub FPGA cores. Place it on your microS
 
 ---
 
-# Game Bub Core Updater
+# Game Bub Core Updater v1.1
 
 A simple, point-and-click desktop utility for managing **Game Bub** FPGA cores directly on your microSD card. It fetches the latest core directory from [cores.gamebub.net](https://cores.gamebub.net/), compares installed versions and update dates, and automatically downloads, extracts, and organizes cores into your `/cores` folder.
 
@@ -76,7 +76,7 @@ pyinstaller --noconfirm --onefile --windowed --name GemOSUpdater gem-update.py
 
 The compiled executable will be generated at `dist/GemOSUpdater.exe`.
 
-> **Automated Releases:** Pushing changes to `gem-update.py` on `main` automatically runs unit tests, builds `GemOSUpdater.exe` on Windows via GitHub Actions (`.github/workflows/release.yml`), and publishes a new [GitHub Release](../../releases) with `GemOSUpdater.exe` attached.
+> **Automated Releases:** Pushing changes to `gem-update.py` on `main` automatically runs unit tests, builds `GemOSUpdater.exe` on Windows via GitHub Actions (`.github/workflows/release.yml`), commits the updated `GemOSUpdater.exe` to the repository root, and publishes a new [GitHub Release](../../releases) with `GemOSUpdater.exe` attached.
 
 ---
 

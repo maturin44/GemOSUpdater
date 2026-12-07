@@ -151,6 +151,10 @@ class ArchiveSecurityAndInstallTests(unittest.TestCase):
                 self.assertTrue(removed)
                 self.assertFalse((sd / "cores" / "author.Test").exists())
 
+    def test_version_marker_and_user_agent(self) -> None:
+        self.assertRegex(gu.__version__, r"^\d+\.\d+(?:\.\d+)?$")
+        self.assertIn(f"GemOSUpdater/{gu.__version__}", gu.USER_AGENT)
+
 
 if __name__ == "__main__":
     unittest.main()

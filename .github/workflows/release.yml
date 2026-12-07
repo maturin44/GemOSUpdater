@@ -1,0 +1,68 @@
+name: Build and Release GemOSUpdater
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "gem-update.py"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python -m unittest -v test_gem_update.py
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build GemOSUpdater.exe
+        run: pyinstaller --noconfirm --onefile --windowed --name GemOSUpdater gem-update.py
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          $exe = "dist/GemOSUpdater.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Expected $exe to exist after PyInstaller build."
+            exit 1
+          }
+          $item = Get-Item $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          Write-Host "Built $($item.FullName) ($($item.Length) bytes, SHA256=$hash)"
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd")
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $tag = "v$date-$shortSha"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $tag = "$tag-r$env:GITHUB_RUN_NUMBER"
+          }
+          gh release create $tag "dist/GemOSUpdater.exe" `
+            --target $env:GITHUB_SHA `
+            --title "GemOSUpdater $tag" `
+            --generate-notes `
+            --latest

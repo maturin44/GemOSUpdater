@@ -76,6 +76,8 @@ pyinstaller --noconfirm --onefile --windowed --name GemOSUpdater gem-update.py
 
 The compiled executable will be generated at `dist/GemOSUpdater.exe`.
 
+> **Automated Releases:** Pushing changes to `gem-update.py` on `main` automatically runs unit tests, builds `GemOSUpdater.exe` on Windows via GitHub Actions (`.github/workflows/release.yml`), and publishes a new [GitHub Release](../../releases) with `GemOSUpdater.exe` attached.
+
 ---
 
 ## Notes

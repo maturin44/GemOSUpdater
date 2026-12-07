@@ -21,8 +21,9 @@ A simple, point-and-click desktop utility for managing **Game Bub** FPGA cores d
 - **Zero External Dependencies:** Built using Python's standard library (`tkinter`, `urllib`, `zipfile`, `tarfile`), available both as a standalone `.exe` and a single `.py` script.
 
 ---
+
 ## Screenshot
-<img width="917" height="707" alt="Screenshot 2026-12-07 133359" src="https://github.com/user-attachments/assets/32d2d02e-c80d-4f56-bfb8-0ff9001f5b2a" />
+<img width="915" height="708" alt="image" src="https://github.com/user-attachments/assets/f9ba0bb0-7fc6-4f4e-9985-0fb0b997a368" />
 
 ---
 

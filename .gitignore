@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.gamebub_cores_state.json
+.tmp_*
+.DS_Store

@@ -71,7 +71,7 @@ python gem-update.py --update-all
 
 ```bash
 pip install pyinstaller
-pyinstaller --noconfirm --onefile --windowed --name GameBubCores gem-update.py
+pyinstaller --noconfirm --onefile --windowed --name GemOSUpdater gem-update.py
 ```
 
 The compiled executable will be generated at `dist/GemOSUpdater.exe`.

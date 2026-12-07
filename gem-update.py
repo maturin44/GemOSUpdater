@@ -26,8 +26,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+__version__ = "1.1"
+
 DIRECTORY_URL = "https://cores.gamebub.net/"
-USER_AGENT = "GameBubCoreManager/2.5 (+https://cores.gamebub.net/)"
+USER_AGENT = f"GemOSUpdater/{__version__} (+https://cores.gamebub.net/)"
 MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024  # 128 MiB safety cap
 ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz", ".tar", ".7z")
 
@@ -774,7 +776,7 @@ def launch_gui() -> None:
     from tkinter import messagebox, scrolledtext, ttk
 
     root = tk.Tk()
-    root.title("Game Bub Core Updater")
+    root.title(f"Game Bub Core Updater v{__version__}")
     root.geometry("920x680")
     root.minsize(720, 480)
 
@@ -812,7 +814,7 @@ def launch_gui() -> None:
 
     tk.Label(
         top_bar,
-        text="Game Bub Core Updater",
+        text=f"Game Bub Core Updater v{__version__}",
         font=(title_font_family, 16, "bold"),
         bg=bg_main,
         fg=text_dark,
@@ -1295,6 +1297,7 @@ def launch_gui() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Manage FPGA cores for Game Bub from cores.gamebub.net")
+    parser.add_argument("--version", action="version", version=f"GemOSUpdater {__version__}")
     parser.add_argument("--update-all", action="store_true", help="Update all installed cores with newer versions")
     args = parser.parse_args()
 

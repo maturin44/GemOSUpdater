@@ -5,5 +5,5 @@
   ```bash
   python3 -m unittest -v test_gem_update.py
   ```
-- Whenever `gem-update.py` (or `.github/workflows/release.yml`) is updated on `main`, `.github/workflows/release.yml` automatically builds `GemOSUpdater.exe` on Windows via PyInstaller, commits the updated `GemOSUpdater.exe` to the repository root, and publishes a new GitHub Release (`v<__version__>`) with `GemOSUpdater.exe` attached (and can also be triggered manually with `workflow_dispatch`).
+- Whenever `gem-update.py` (or `.github/workflows/release.yml`) is updated on `main`, `.github/workflows/release.yml` automatically builds `GemOSUpdater.exe` on Windows via PyInstaller, commits the updated `GemOSUpdater.exe` to the repository root, and publishes a new GitHub Release (`v<__version__>`) with both `GemOSUpdater.exe` and `gem-update.py` attached (and can also be triggered manually with `workflow_dispatch`).
 - Do not build a Linux binary with PyInstaller and rename it to `.exe`—`GemOSUpdater.exe` must be compiled on Windows.

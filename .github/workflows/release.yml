@@ -95,7 +95,7 @@ jobs:
               $tag = "$tag-r$env:GITHUB_RUN_NUMBER"
             }
           }
-          gh release create $tag "GemOSUpdater.exe" `
+          gh release create $tag "GemOSUpdater.exe" "gem-update.py" `
             --target $releaseSha `
             --title "GemOSUpdater $tag" `
             --generate-notes `

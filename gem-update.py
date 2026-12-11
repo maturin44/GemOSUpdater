@@ -26,12 +26,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-__version__ = "1.1"
+__version__ = "1.2"
 
 DIRECTORY_URL = "https://cores.gamebub.net/"
 USER_AGENT = f"GemOSUpdater/{__version__} (+https://cores.gamebub.net/)"
 MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024  # 128 MiB safety cap
-ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz", ".tar", ".7z")
+ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz", ".7z")
+_IGNORED_ARCHIVE_DIRS = {"__macosx", ".git"}
 
 _CORE_ID_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CORE_ID_FIND_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)\b")
@@ -40,7 +41,7 @@ _DATE_FULL_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _VERSION_FULL_RE = re.compile(r"v?\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._-]+)?")
 _CONTENT_DISP_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
 _HTML_ARCHIVE_HREF_RE = re.compile(
-    r"""href=["']([^"']+(?:\.zip|\.tar\.gz|\.tgz|\.7z)[^"']*)["']""",
+    r"""href=["']([^"']+(?:\.zip|\.tar\.gz|\.tgz|\.tar\.bz2|\.tar\.xz|\.7z)[^"']*)["']""",
     re.IGNORECASE,
 )
 
@@ -608,28 +609,168 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
             tf.extract(member, dest_resolved, set_attrs=False)
 
 
+def _read_core_json_id(core_dir: Path) -> str:
+    """Returns metadata.id from core.json inside core_dir, or empty string if unavailable."""
+    core_json = core_dir / "core.json"
+    if not core_json.is_file():
+        return ""
+    try:
+        doc = json.loads(core_json.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            meta = doc.get("metadata", doc)
+            if isinstance(meta, dict):
+                val = meta.get("id")
+                if isinstance(val, str):
+                    return val.strip()
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def _has_bitstream_from_core_json(core_dir: Path) -> bool:
+    """Returns True if core.json references at least one existing .bit file inside core_dir."""
+    core_json = core_dir / "core.json"
+    if not core_json.is_file():
+        return False
+    try:
+        doc = json.loads(core_json.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    bitstreams = doc.get("bitstreams")
+    if not isinstance(bitstreams, list):
+        return False
+    base = core_dir.resolve()
+    for entry in bitstreams:
+        if not isinstance(entry, dict):
+            continue
+        fname = entry.get("filename")
+        if not isinstance(fname, str) or not fname.lower().endswith(".bit"):
+            continue
+        try:
+            candidate = (base / fname).resolve()
+        except OSError:
+            continue
+        if candidate.is_relative_to(base) and candidate.is_file():
+            return True
+    return False
+
+
+def _is_valid_core_dir(directory: Path) -> bool:
+    """Returns True if directory contains at least a .json file and a .bit file."""
+    if not directory.is_dir():
+        return False
+    has_json = False
+    has_bit = False
+    try:
+        for entry in directory.iterdir():
+            if entry.name.startswith("._") or not entry.is_file():
+                continue
+            suffix = entry.suffix.lower()
+            if suffix == ".json":
+                has_json = True
+            elif suffix == ".bit":
+                has_bit = True
+            if has_json and has_bit:
+                return True
+    except OSError:
+        return False
+    if has_json and _has_bitstream_from_core_json(directory):
+        return True
+    return False
+
+
+def _find_valid_core_dirs(staging_dir: Path) -> list[Path]:
+    """Finds all directories under staging_dir that contain at least a .bit and .json file."""
+    found: list[Path] = []
+    for root_str, dirnames, _filenames in os.walk(staging_dir):
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in _IGNORED_ARCHIVE_DIRS)
+        cur = Path(root_str)
+        if _is_valid_core_dir(cur):
+            found.append(cur)
+    return found
+
+
 def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
-    """Finds the folder containing core files inside an extracted archive."""
-    entries = [p for p in staging_dir.iterdir() if p.name != "__MACOSX"]
-    if not entries:
-        return staging_dir
+    """Finds the actual core folder (containing at least .bit and .json) inside an extracted archive.
 
-    exact_match = staging_dir / core_id
-    if exact_match.is_dir():
-        return exact_match
+    Prioritizes valid core folders inside a 'cores' directory (shallowest first) so that
+    unrelated source code, documentation, licenses, firmware images, or sibling cores are
+    discarded. Falls back to valid core folders elsewhere in the archive when no 'cores'
+    directory is present. Raises RuntimeError if no valid core folder is found.
+    """
+    candidates = _find_valid_core_dirs(staging_dir)
+    if not candidates:
+        raise RuntimeError(
+            f"No valid core folder (containing at least a .bit and .json file) found in archive for '{core_id}'"
+        )
 
-    current = staging_dir
-    while True:
-        children = [p for p in current.iterdir() if p.name != "__MACOSX"]
-        if len(children) == 1 and children[0].is_dir():
-            current = children[0]
+    lower_id = core_id.lower()
+    short_name_lower = core_id.split(".", 1)[-1].lower() if "." in core_id else lower_id
+
+    def _score(d: Path) -> tuple[bool, tuple[int, ...], tuple[str, ...]]:
+        rel_parts = d.relative_to(staging_dir).parts
+        lower_parts = tuple(p.lower() for p in rel_parts)
+        if "cores" in lower_parts:
+            cores_priority = 0
+            cores_idx = lower_parts.index("cores")
+        elif "core" in lower_parts:
+            cores_priority = 1
+            cores_idx = lower_parts.index("core")
         else:
-            break
+            cores_priority = 2
+            cores_idx = 999
+        meta_id = _read_core_json_id(d)
+        has_core_json = (d / "core.json").is_file()
 
-    if (current / core_id).is_dir():
-        return current / core_id
+        if meta_id == core_id:
+            meta_match = 0
+        elif meta_id and meta_id.lower() == lower_id:
+            meta_match = 1
+        elif not meta_id:
+            meta_match = 2
+        else:
+            meta_match = 3
 
-    return current
+        if d.name == core_id:
+            name_match = 0
+        elif d.name.lower() == lower_id:
+            name_match = 1
+        elif d.name.lower() == short_name_lower:
+            name_match = 2
+        else:
+            name_match = 3
+
+        dir_looks_like_other_core_id = (
+            name_match > 1 and "." in d.name and is_valid_core_id(d.name)
+        )
+        explicit_mismatch = (meta_match == 3 and name_match > 1) or (
+            meta_match == 2 and dir_looks_like_other_core_id
+        )
+        rank = (
+            1 if explicit_mismatch else 0,
+            cores_priority,
+            cores_idx,
+            meta_match,
+            name_match,
+            0 if has_core_json else 1,
+            len(rel_parts),
+        )
+        return explicit_mismatch, rank, rel_parts
+
+    scored = [(d, *_score(d)) for d in candidates]
+
+    if len(scored) > 1 and all(explicit_mismatch for _, explicit_mismatch, _, _ in scored):
+        distinct_ids = {(_read_core_json_id(d) or d.name).lower() for d, _, _, _ in scored}
+        if len(distinct_ids) > 1:
+            raise RuntimeError(
+                f"Archive contains multiple cores ({', '.join(sorted(distinct_ids))}), "
+                f"none matching '{core_id}'"
+            )
+
+    scored.sort(key=lambda item: (item[2], item[3]))
+    return scored[0][0]
 
 
 def _replace_dir_atomically(source_root: Path, target_dir: Path) -> None:
@@ -643,7 +784,11 @@ def _replace_dir_atomically(source_root: Path, target_dir: Path) -> None:
         shutil.move(str(target_dir), str(backup_dir))
 
     try:
-        shutil.copytree(source_root, target_dir)
+        shutil.copytree(
+            source_root,
+            target_dir,
+            ignore=shutil.ignore_patterns("__MACOSX", ".DS_Store", "._*"),
+        )
     except Exception:
         if target_dir.exists():
             shutil.rmtree(target_dir, ignore_errors=True)
@@ -660,12 +805,21 @@ def _extract_download_url_from_html(html_bytes: bytes, base_url: str) -> str | N
     text = html_bytes.decode("utf-8", errors="replace")
     parser = _TableAndLinkParser(base_url)
     parser.feed(text)
+    candidates: list[str] = []
     for lnk in parser.all_links:
         if urllib.parse.urlparse(lnk).path.lower().endswith(ARCHIVE_EXTS):
-            return lnk
+            candidates.append(lnk)
     for m in _HTML_ARCHIVE_HREF_RE.finditer(text):
-        return urllib.parse.urljoin(base_url, m.group(1))
-    return None
+        candidates.append(urllib.parse.urljoin(base_url, m.group(1)))
+    if not candidates:
+        return None
+    for lnk in candidates:
+        if "/releases/download/" in urllib.parse.urlparse(lnk).path.lower():
+            return lnk
+    for lnk in candidates:
+        if "/archive/" not in urllib.parse.urlparse(lnk).path.lower():
+            return lnk
+    return candidates[0]
 
 
 def install_or_update_core(
@@ -673,7 +827,7 @@ def install_or_update_core(
     existing: InstalledCore | None,
     log_fn: Callable[[str], None] = print,
 ) -> bool:
-    """Downloads the original archive, extracts it safely, and places the core folder in ./cores/<core_id>/."""
+    """Downloads the archive, extracts only the validated core folder, and installs it into ./cores/<core_id>/."""
     if not is_valid_core_id(remote.core_id):
         log_fn(f"[ERR] Invalid core ID '{remote.core_id}'; refusing to install.")
         return False
@@ -710,24 +864,28 @@ def install_or_update_core(
         lower_name = (suggested_name or urllib.parse.urlparse(final_url).path).lower()
 
         is_zip = zipfile.is_zipfile(tmp_archive) or lower_name.endswith(".zip")
-        is_tar = (
-            not is_zip
-            and (archive_bytes.startswith(b"\x1f\x8b") or lower_name.endswith((".tar.gz", ".tgz", ".tar")))
+        is_tar = not is_zip and (
+            archive_bytes.startswith(b"\x1f\x8b")
+            or lower_name.endswith((".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz"))
+            or tarfile.is_tarfile(str(tmp_archive))
         )
 
-        if is_zip or is_tar:
-            if is_zip:
-                _safe_extract_zip(tmp_archive, staging_dir)
-            else:
-                _safe_extract_tar(tmp_archive, staging_dir)
-            source_root = _resolve_extracted_core_root(staging_dir, remote.core_id)
-            _replace_dir_atomically(source_root, target_dir)
+        if not (is_zip or is_tar):
+            raw_name = suggested_name or Path(urllib.parse.urlparse(final_url).path).name or "download"
+            safe_name = Path(raw_name).name or "download"
+            raise RuntimeError(
+                f"Downloaded file '{safe_name}' is not a supported archive (.zip/.tar) containing a core"
+            )
+
+        if is_zip:
+            _safe_extract_zip(tmp_archive, staging_dir)
         else:
-            target_dir.mkdir(parents=True, exist_ok=True)
-            raw_name = suggested_name or Path(urllib.parse.urlparse(final_url).path).name or "core.bin"
-            safe_name = Path(raw_name).name or "core.bin"
-            shutil.copy2(tmp_archive, target_dir / safe_name)
-            log_fn(f"[!] Downloaded single file '{safe_name}' into folder {target_dir}")
+            _safe_extract_tar(tmp_archive, staging_dir)
+        source_root = _resolve_extracted_core_root(staging_dir, remote.core_id)
+        rel_source = source_root.relative_to(staging_dir).as_posix()
+        if rel_source != ".":
+            log_fn(f"Selected core folder '{rel_source}' from archive.")
+        _replace_dir_atomically(source_root, target_dir)
 
         state = load_local_state()
         state[remote.core_id] = {

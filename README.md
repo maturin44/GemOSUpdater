@@ -6,7 +6,7 @@ Point-and-click desktop updater for Game Bub FPGA cores. Place it on your microS
 
 ---
 
-# Game Bub Core Updater v1.1
+# Game Bub Core Updater v1.2
 
 A simple, point-and-click desktop utility for managing **Game Bub** FPGA cores directly on your microSD card. It fetches the latest core directory from [cores.gamebub.net](https://cores.gamebub.net/), compares installed versions and update dates, and automatically downloads, extracts, and organizes cores into your `/cores` folder.
 
@@ -17,7 +17,7 @@ A simple, point-and-click desktop utility for managing **Game Bub** FPGA cores d
 - **Point-and-Click Interface:** Browse readable core cards with descriptions, version info, and last-updated dates—no command line required.
 - **Smart Update Detection:** Checks installed `core.json` metadata and local state to flag cores with newer versions or release dates.
 - **One-Click Filtering & Selection:** Filter by **All**, **Update Ready**, **Not Installed**, or **Up to Date**, search by name/author/description, or click **Select All Updates**.
-- **Automatic Extraction & Cleanup:** Downloads core archives, unwraps nested folder structures cleanly into `./cores/<CoreId>/`, and lets you remove unwanted cores with confirmation.
+- **Automatic Extraction & Cleanup:** Downloads core archives, locates and keeps only the validated core folder (prioritizing `cores/` and requiring at least `.bit` and `.json` files alongside any bundled BIOS/data files) into `./cores/<CoreId>/` while discarding unrelated source code, docs, or extra files, and lets you remove unwanted cores with confirmation.
 - **Zero External Dependencies:** Built using Python's standard library (`tkinter`, `urllib`, `zipfile`, `tarfile`), available both as a standalone `.exe` and a single `.py` script.
 
 ---

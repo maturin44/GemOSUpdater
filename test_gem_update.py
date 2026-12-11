@@ -155,6 +155,263 @@ class ArchiveSecurityAndInstallTests(unittest.TestCase):
         self.assertRegex(gu.__version__, r"^\d+\.\d+(?:\.\d+)?$")
         self.assertIn(f"GemOSUpdater/{gu.__version__}", gu.USER_AGENT)
 
+    @staticmethod
+    def _make_zip(entries: dict[str, bytes | str]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content)
+        return buf.getvalue()
+
+    def _run_install(self, sd: Path, core_id: str, payload: bytes, filename: str = "core.zip") -> tuple[bool, list[str]]:
+        remote = gu.RemoteCore(
+            core_id=core_id,
+            name=core_id,
+            author=core_id.split(".", 1)[0],
+            version="1.0.0",
+            updated_date="2026-12-01",
+            description="Test core",
+            download_url=f"https://example.invalid/{filename}",
+        )
+        logs: list[str] = []
+        with (
+            mock.patch.object(gu, "SCRIPT_DIR", sd),
+            mock.patch.object(gu, "CORES_DIR", sd / "cores"),
+            mock.patch.object(gu, "STATE_FILE", sd / ".gamebub_cores_state.json"),
+            mock.patch.object(gu, "fetch_url_bytes_and_name", return_value=(payload, remote.download_url, filename)),
+        ):
+            ok = gu.install_or_update_core(remote, None, log_fn=logs.append)
+        return ok, logs
+
+    def test_extracts_only_cores_folder_and_discards_docs_and_source(self) -> None:
+        zip_bytes = self._make_zip({
+            "README.md": "readme",
+            "LICENSE": "gpl",
+            "SOURCE.txt": "source info",
+            "docs/guide.md": "docs",
+            "src/rtl/top.v": "module top; endmodule",
+            "firmware.uf2": b"UF2",
+            "cores/Wenwald.2600/core.json": json.dumps({"metadata": {"id": "Wenwald.2600", "name": "2600", "version": "1.3.0"}}),
+            "cores/Wenwald.2600/files.json": "{}",
+            "cores/Wenwald.2600/2600_rev4.bit": b"BITSTREAM",
+            "cores/Wenwald.2600/bios.rom": b"BIOSDATA",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "Wenwald.2600", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "Wenwald.2600"
+            names = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file())
+            self.assertEqual(names, ["2600_rev4.bit", "bios.rom", "core.json", "files.json"])
+
+    def test_extracts_matching_core_from_multi_core_archive(self) -> None:
+        zip_bytes = self._make_zip({
+            "INSTALL.txt": "instructions",
+            "dock-firmware.uf2": b"UF2",
+            "cores/apolkosnik.Minimig/core.json": json.dumps({"metadata": {"id": "apolkosnik.Minimig", "version": "0.11.0"}}),
+            "cores/apolkosnik.Minimig/minimig.bit": b"MINIMIG",
+            "cores/apolkosnik.Minimig040/core.json": json.dumps({"metadata": {"id": "apolkosnik.Minimig040", "version": "0.5.0"}}),
+            "cores/apolkosnik.Minimig040/minimig040.bit": b"MINIMIG040",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "apolkosnik.Minimig040", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "apolkosnik.Minimig040"
+            names = sorted(p.name for p in installed_dir.iterdir())
+            self.assertEqual(names, ["core.json", "minimig040.bit"])
+            self.assertFalse((sd / "cores" / "apolkosnik.Minimig").exists())
+
+    def test_prefers_shallowest_cores_folder_over_alternate_firmware_variant(self) -> None:
+        zip_bytes = self._make_zip({
+            "BUILD.json": "{}",
+            "README.txt": "info",
+            "cores/Retro-Bub.GG/core.json": json.dumps({"metadata": {"id": "Retro-Bub.GG", "version": "0.5.4"}}),
+            "cores/Retro-Bub.GG/gg.bit": b"STANDARD_FW",
+            "retrobub-firmware/cores/Retro-Bub.GG/core.json": json.dumps({"metadata": {"id": "Retro-Bub.GG", "version": "0.5.4"}}),
+            "retrobub-firmware/cores/Retro-Bub.GG/gg.bit": b"RETROBUB_FW",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "Retro-Bub.GG", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "Retro-Bub.GG"
+            self.assertEqual((installed_dir / "gg.bit").read_bytes(), b"STANDARD_FW")
+            self.assertFalse((installed_dir / "BUILD.json").exists())
+            self.assertFalse((installed_dir / "retrobub-firmware").exists())
+
+    def test_keeps_direct_cores_folder_with_bios_and_discards_source_docs(self) -> None:
+        zip_bytes = self._make_zip({
+            "release-v1/README.md": "readme",
+            "release-v1/docs/manual.md": "manual",
+            "release-v1/src/core.v": "module core; endmodule",
+            "release-v1/cores/core.json": json.dumps({"metadata": {"name": "Direct", "version": "1.0.0"}}),
+            "release-v1/cores/direct.bit": b"BIT",
+            "release-v1/cores/bios/boot.rom": b"BIOS",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "author.Direct", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "author.Direct"
+            names = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file())
+            self.assertEqual(names, ["bios/boot.rom", "core.json", "direct.bit"])
+
+    def test_prefers_cores_folder_over_non_cores_folder_with_bit_and_json(self) -> None:
+        zip_bytes = self._make_zip({
+            "build/author.Core/core.json": json.dumps({"metadata": {"id": "author.Core"}}),
+            "build/author.Core/core.bit": b"DEV",
+            "build/author.Core/debug.log": "debug",
+            "cores/author.Core/core.json": json.dumps({"metadata": {"id": "author.Core"}}),
+            "cores/author.Core/core.bit": b"RELEASE",
+            "cores/author.Core/bios.bin": b"BIOS",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "author.Core", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "author.Core"
+            self.assertEqual((installed_dir / "core.bit").read_bytes(), b"RELEASE")
+            self.assertTrue((installed_dir / "bios.bin").exists())
+            self.assertFalse((installed_dir / "debug.log").exists())
+
+    def test_falls_back_to_root_core_folder_without_cores_parent(self) -> None:
+        zip_bytes = self._make_zip({
+            "docs/README.md": "docs",
+            "src/top.v": "module top; endmodule",
+            "elipsitz.N64/core.json": json.dumps({"metadata": {"id": "elipsitz.N64", "version": "0.3.0"}}),
+            "elipsitz.N64/N64.bit": b"N64BIT",
+            "elipsitz.N64/n64rt.sys": b"RT",
+            "elipsitz.N64/n64savedb.txt": "db",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "elipsitz.N64", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "elipsitz.N64"
+            names = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file())
+            self.assertEqual(names, ["N64.bit", "core.json", "n64rt.sys", "n64savedb.txt"])
+
+    def test_rejects_source_only_archive_and_preserves_existing_core(self) -> None:
+        zip_bytes = self._make_zip({
+            "repo-main/README.md": "source repo",
+            "repo-main/rtl/top.v": "module top; endmodule",
+            "repo-main/metadata/core.json": json.dumps({"metadata": {"id": "author.Test"}}),
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            existing = sd / "cores" / "author.Test"
+            existing.mkdir(parents=True)
+            (existing / "keep.bit").write_bytes(b"ORIGINAL")
+            (existing / "core.json").write_text("{}", encoding="utf-8")
+
+            ok, logs = self._run_install(sd, "author.Test", zip_bytes)
+            self.assertFalse(ok)
+            self.assertTrue(any("[ERR]" in line for line in logs))
+            self.assertEqual((existing / "keep.bit").read_bytes(), b"ORIGINAL")
+
+    def test_rejects_archive_missing_json_and_non_archive_downloads(self) -> None:
+        bit_only_zip = self._make_zip({
+            "cores/author.NoJson/core.bit": b"BITONLY",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok_zip, _ = self._run_install(sd, "author.NoJson", bit_only_zip)
+            self.assertFalse(ok_zip)
+            self.assertFalse((sd / "cores" / "author.NoJson").exists())
+
+            ok_raw, _ = self._run_install(sd, "author.RawFile", b"plain text", filename="README.txt")
+            self.assertFalse(ok_raw)
+            self.assertFalse((sd / "cores" / "author.RawFile").exists())
+
+    def test_ignores_macosx_metadata_and_appledouble_files(self) -> None:
+        zip_bytes = self._make_zip({
+            "__MACOSX/cores/author.Mac/._core.json": b"junk",
+            "__MACOSX/cores/author.Mac/._core.bit": b"junk",
+            "cores/author.Mac/core.json": json.dumps({"metadata": {"id": "author.Mac"}}),
+            "cores/author.Mac/core.bit": b"REALBIT",
+            "cores/author.Mac/._core.bit": b"junk",
+            "cores/author.Mac/.DS_Store": b"junk",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "author.Mac", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "author.Mac"
+            names = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file())
+            self.assertEqual(names, ["core.bit", "core.json"])
+
+    def test_rejects_ambiguous_multi_core_archive_with_no_match(self) -> None:
+        zip_bytes = self._make_zip({
+            "cores/a.One/core.json": json.dumps({"metadata": {"id": "a.One"}}),
+            "cores/a.One/one.bit": b"ONE",
+            "cores/b.Two/core.json": json.dumps({"metadata": {"id": "b.Two"}}),
+            "cores/b.Two/two.bit": b"TWO",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "c.Three", zip_bytes)
+            self.assertFalse(ok)
+            self.assertFalse((sd / "cores" / "c.Three").exists())
+
+    def test_accepts_core_json_referencing_nested_bitstream(self) -> None:
+        zip_bytes = self._make_zip({
+            "docs/README.md": "docs",
+            "cores/author.SubBit/core.json": json.dumps({
+                "metadata": {"id": "author.SubBit"},
+                "bitstreams": [{"target": "gamebub_rev4", "filename": "bitstreams/rev4.bit"}],
+            }),
+            "cores/author.SubBit/bitstreams/rev4.bit": b"SUBBIT",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "author.SubBit", zip_bytes)
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "author.SubBit"
+            names = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file())
+            self.assertEqual(names, ["bitstreams/rev4.bit", "core.json"])
+
+    def test_html_release_page_prefers_release_asset_over_source_archive(self) -> None:
+        html = b"""
+        <html><body>
+          <a href="/owner/repo/archive/refs/tags/v1.0.zip">Source code (zip)</a>
+          <a href="/owner/repo/releases/download/v1.0/owner.Core-v1.0.zip">owner.Core-v1.0.zip</a>
+        </body></html>
+        """
+        picked = gu._extract_download_url_from_html(html, "https://github.com/owner/repo/releases/tag/v1.0")
+        self.assertEqual(picked, "https://github.com/owner/repo/releases/download/v1.0/owner.Core-v1.0.zip")
+
+    def test_extracts_pcengine_subfolder_directly_into_sd_cores(self) -> None:
+        zip_bytes = self._make_zip({
+            "cores/ToadyM.PcEngine/settings.json": "{}",
+            "cores/ToadyM.PcEngine/PcEngine.bit": b"PCEBIT",
+            "cores/ToadyM.PcEngine/files.json": "{}",
+            "cores/ToadyM.PcEngine/core.json": json.dumps({"metadata": {"id": "ToadyM.PcEngine", "version": "1.0.2"}}),
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "ToadyM.PcEngine", zip_bytes, filename="PcEngine_Gamebub.zip")
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "ToadyM.PcEngine"
+            self.assertTrue(installed_dir.is_dir())
+            self.assertFalse((installed_dir / "cores").exists())
+            names = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file())
+            self.assertEqual(names, ["PcEngine.bit", "core.json", "files.json", "settings.json"])
+
+    def test_prefers_singular_core_folder_over_build_folder(self) -> None:
+        zip_bytes = self._make_zip({
+            "build/ToadyM.PcEngine/core.json": json.dumps({"metadata": {"id": "ToadyM.PcEngine"}}),
+            "build/ToadyM.PcEngine/PcEngine.bit": b"BUILD",
+            "core/ToadyM.PcEngine/core.json": json.dumps({"metadata": {"id": "ToadyM.PcEngine"}}),
+            "core/ToadyM.PcEngine/PcEngine.bit": b"RELEASE",
+            "docs/README.md": "docs",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "ToadyM.PcEngine", zip_bytes)
+            self.assertTrue(ok)
+            self.assertEqual((sd / "cores" / "ToadyM.PcEngine" / "PcEngine.bit").read_bytes(), b"RELEASE")
+
 
 if __name__ == "__main__":
     unittest.main()

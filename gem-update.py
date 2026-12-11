@@ -712,8 +712,15 @@ def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
     def _score(d: Path) -> tuple[bool, tuple[int, ...], tuple[str, ...]]:
         rel_parts = d.relative_to(staging_dir).parts
         lower_parts = tuple(p.lower() for p in rel_parts)
-        in_cores = "cores" in lower_parts
-        cores_idx = lower_parts.index("cores") if in_cores else 999
+        if "cores" in lower_parts:
+            cores_priority = 0
+            cores_idx = lower_parts.index("cores")
+        elif "core" in lower_parts:
+            cores_priority = 1
+            cores_idx = lower_parts.index("core")
+        else:
+            cores_priority = 2
+            cores_idx = 999
         meta_id = _read_core_json_id(d)
         has_core_json = (d / "core.json").is_file()
 
@@ -743,7 +750,7 @@ def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
         )
         rank = (
             1 if explicit_mismatch else 0,
-            0 if in_cores else 1,
+            cores_priority,
             cores_idx,
             meta_match,
             name_match,

@@ -381,6 +381,37 @@ class ArchiveSecurityAndInstallTests(unittest.TestCase):
         picked = gu._extract_download_url_from_html(html, "https://github.com/owner/repo/releases/tag/v1.0")
         self.assertEqual(picked, "https://github.com/owner/repo/releases/download/v1.0/owner.Core-v1.0.zip")
 
+    def test_extracts_pcengine_subfolder_directly_into_sd_cores(self) -> None:
+        zip_bytes = self._make_zip({
+            "cores/ToadyM.PcEngine/settings.json": "{}",
+            "cores/ToadyM.PcEngine/PcEngine.bit": b"PCEBIT",
+            "cores/ToadyM.PcEngine/files.json": "{}",
+            "cores/ToadyM.PcEngine/core.json": json.dumps({"metadata": {"id": "ToadyM.PcEngine", "version": "1.0.2"}}),
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "ToadyM.PcEngine", zip_bytes, filename="PcEngine_Gamebub.zip")
+            self.assertTrue(ok)
+            installed_dir = sd / "cores" / "ToadyM.PcEngine"
+            self.assertTrue(installed_dir.is_dir())
+            self.assertFalse((installed_dir / "cores").exists())
+            names = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file())
+            self.assertEqual(names, ["PcEngine.bit", "core.json", "files.json", "settings.json"])
+
+    def test_prefers_singular_core_folder_over_build_folder(self) -> None:
+        zip_bytes = self._make_zip({
+            "build/ToadyM.PcEngine/core.json": json.dumps({"metadata": {"id": "ToadyM.PcEngine"}}),
+            "build/ToadyM.PcEngine/PcEngine.bit": b"BUILD",
+            "core/ToadyM.PcEngine/core.json": json.dumps({"metadata": {"id": "ToadyM.PcEngine"}}),
+            "core/ToadyM.PcEngine/PcEngine.bit": b"RELEASE",
+            "docs/README.md": "docs",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "ToadyM.PcEngine", zip_bytes)
+            self.assertTrue(ok)
+            self.assertEqual((sd / "cores" / "ToadyM.PcEngine" / "PcEngine.bit").read_bytes(), b"RELEASE")
+
 
 if __name__ == "__main__":
     unittest.main()

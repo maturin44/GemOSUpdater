@@ -18,7 +18,6 @@ A simple, point-and-click desktop utility for managing **Game Bub** FPGA cores d
 - **Smart Update Detection:** Checks installed `core.json` metadata and local state to flag cores with newer versions or release dates.
 - **One-Click Filtering & Selection:** Filter by **All**, **Update Ready**, **Not Installed**, or **Up to Date**, search by name/author/description, or click **Select All Updates**.
 - **Automatic Extraction & Cleanup:** Downloads core archives, locates and keeps only the validated core folder (prioritizing `cores/` and requiring at least `.bit` and `.json` files alongside any bundled BIOS/data files) into `./cores/<CoreId>/` while discarding unrelated source code, docs, or extra files, and lets you remove unwanted cores with confirmation.
-- **Multi-Profile Selection with README Guidance:** When an archive includes multiple valid profiles for the same core (for example, stock vs. custom firmware variants), the updater automatically displays the archive's `README` and prompts you to choose which profile to install.
 - **Zero External Dependencies:** Built using Python's standard library (`tkinter`, `urllib`, `zipfile`, `tarfile`), available both as a standalone `.exe` and a single `.py` script.
 
 ---

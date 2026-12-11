@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail; python3 -c 'import sys; assert sys.version_info >= (3, 10), f\"Python 3.10+ required, got {sys.version}\"'; pkgs=\"\"; python3 -c 'import tkinter' >/dev/null 2>&1 || pkgs=\"$pkgs python3-tk\"; command -v xvfb-run >/dev/null 2>&1 || pkgs=\"$pkgs xvfb\"; if [ -n \"$pkgs\" ] && command -v apt-get >/dev/null 2>&1; then SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=\"sudo\"; fi; $SUDO apt-get update -qq; $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs; fi; python3 -c 'import tkinter'; python3 -m unittest -v test_gem_update.py; python3 gem-update.py --version"
+}

@@ -33,6 +33,8 @@ USER_AGENT = f"GemOSUpdater/{__version__} (+https://cores.gamebub.net/)"
 MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024  # 128 MiB safety cap
 ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz", ".7z")
 _IGNORED_ARCHIVE_DIRS = {"__macosx", ".git"}
+_README_TEXT_EXTS = {"", ".txt", ".md", ".markdown", ".rst", ".nfo"}
+_MAX_README_BYTES = 64 * 1024  # 64 KiB cap for README guidance display
 
 _CORE_ID_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CORE_ID_FIND_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)\b")
@@ -692,13 +694,84 @@ def _find_valid_core_dirs(staging_dir: Path) -> list[Path]:
     return found
 
 
-def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
-    """Finds the actual core folder (containing at least .bit and .json) inside an extracted archive.
+def _find_archive_readme(staging_dir: Path) -> tuple[str, str] | None:
+    """Finds the best README (or INSTALL) text file in staging_dir, preferring the archive root.
 
-    Prioritizes valid core folders inside a 'cores' directory (shallowest first) so that
-    unrelated source code, documentation, licenses, firmware images, or sibling cores are
-    discarded. Falls back to valid core folders elsewhere in the archive when no 'cores'
-    directory is present. Raises RuntimeError if no valid core folder is found.
+    Returns (relative_posix_path, text) or None if no readable README is found.
+    """
+    matches: list[tuple[tuple[int, int, str], Path, str]] = []
+    for root_str, dirnames, filenames in os.walk(staging_dir):
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in _IGNORED_ARCHIVE_DIRS)
+        cur = Path(root_str)
+        for fname in filenames:
+            if fname.startswith("._"):
+                continue
+            fpath = cur / fname
+            if not fpath.is_file():
+                continue
+            suffix = fpath.suffix.lower()
+            if suffix not in _README_TEXT_EXTS:
+                continue
+            stem = fpath.stem.lower() if suffix else fname.lower()
+            if stem == "readme":
+                priority = 0
+            elif stem.startswith("readme"):
+                priority = 1
+            elif stem == "install":
+                priority = 2
+            else:
+                continue
+            rel_parts = fpath.relative_to(staging_dir).parts
+            rel_posix = "/".join(rel_parts)
+            matches.append(((len(rel_parts), priority, rel_posix.lower()), fpath, rel_posix))
+
+    if not matches:
+        return None
+
+    matches.sort(key=lambda item: item[0])
+    for _, fpath, rel_posix in matches:
+        try:
+            with fpath.open("rb") as fh:
+                raw = fh.read(_MAX_README_BYTES + 1)
+            truncated = len(raw) > _MAX_README_BYTES
+            if truncated:
+                raw = raw[:_MAX_README_BYTES]
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            if truncated:
+                text += "\n\n... (README truncated)"
+            return rel_posix, text
+        except OSError:
+            continue
+    return None
+
+
+def _format_core_dir_summary(core_dir: Path) -> str:
+    """Returns a concise summary of files inside a core folder for display in selection UI."""
+    try:
+        files = sorted(
+            p.name for p in core_dir.iterdir()
+            if p.is_file() and not p.name.startswith("._") and p.name != ".DS_Store"
+        )
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    if len(files) <= 5:
+        return ", ".join(files)
+    return f"{', '.join(files[:4])}, ... ({len(files)} files)"
+
+
+def _resolve_extracted_core_candidates(staging_dir: Path, core_id: str) -> list[Path]:
+    """Returns ranked valid core folder candidates for core_id inside an extracted archive.
+
+    Prioritizes valid core folders inside a 'cores' (or 'core') directory (shallowest first)
+    so unrelated source code, documentation, licenses, firmware images, or sibling cores are
+    discarded. When multiple matching profiles exist for the same core (e.g. stock firmware
+    vs. custom firmware variants), returns all matching candidates in preference order so the
+    caller can let the user choose. Raises RuntimeError if no valid core folder is found or
+    if multiple unrelated cores exist with none matching core_id.
     """
     candidates = _find_valid_core_dirs(staging_dir)
     if not candidates:
@@ -709,7 +782,7 @@ def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
     lower_id = core_id.lower()
     short_name_lower = core_id.split(".", 1)[-1].lower() if "." in core_id else lower_id
 
-    def _score(d: Path) -> tuple[bool, tuple[int, ...], tuple[str, ...]]:
+    def _score(d: Path) -> tuple[bool, bool, tuple[int, ...], tuple[str, ...]]:
         rel_parts = d.relative_to(staging_dir).parts
         lower_parts = tuple(p.lower() for p in rel_parts)
         if "cores" in lower_parts:
@@ -748,6 +821,7 @@ def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
         explicit_mismatch = (meta_match == 3 and name_match > 1) or (
             meta_match == 2 and dir_looks_like_other_core_id
         )
+        id_matched = meta_match <= 1 or name_match <= 1
         rank = (
             1 if explicit_mismatch else 0,
             cores_priority,
@@ -757,20 +831,277 @@ def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
             0 if has_core_json else 1,
             len(rel_parts),
         )
-        return explicit_mismatch, rank, rel_parts
+        return explicit_mismatch, id_matched, rank, rel_parts
 
     scored = [(d, *_score(d)) for d in candidates]
+    matching = [item for item in scored if not item[1]]
 
-    if len(scored) > 1 and all(explicit_mismatch for _, explicit_mismatch, _, _ in scored):
-        distinct_ids = {(_read_core_json_id(d) or d.name).lower() for d, _, _, _ in scored}
-        if len(distinct_ids) > 1:
-            raise RuntimeError(
-                f"Archive contains multiple cores ({', '.join(sorted(distinct_ids))}), "
-                f"none matching '{core_id}'"
+    if not matching:
+        if len(scored) > 1:
+            distinct_ids = {(_read_core_json_id(d) or d.name).lower() for d, _, _, _, _ in scored}
+            if len(distinct_ids) > 1:
+                raise RuntimeError(
+                    f"Archive contains multiple cores ({', '.join(sorted(distinct_ids))}), "
+                    f"none matching '{core_id}'"
+                )
+        scored.sort(key=lambda item: (item[3], item[4]))
+        return [item[0] for item in scored]
+
+    id_matched_items = [item for item in matching if item[2]]
+    eligible = id_matched_items if id_matched_items else matching
+    eligible.sort(key=lambda item: (item[3], item[4]))
+    return [item[0] for item in eligible]
+
+
+def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
+    """Finds the top-ranked valid core folder inside an extracted archive."""
+    return _resolve_extracted_core_candidates(staging_dir, core_id)[0]
+
+
+def _prompt_core_variant_cli(
+    remote: RemoteCore,
+    candidates: list[Path],
+    staging_dir: Path,
+    readme: tuple[str, str] | None,
+) -> Path | None:
+    """Interactive terminal prompt when an archive contains multiple valid core profiles."""
+    print(f"\nMultiple valid core profiles found for {remote.name} ({remote.core_id}):")
+    if readme:
+        readme_name, readme_text = readme
+        print(f"--- {readme_name} ---")
+        print(readme_text)
+        print("-" * (len(readme_name) + 8))
+    else:
+        print("(No README found in archive.)")
+
+    for idx, cand in enumerate(candidates, start=1):
+        rel = cand.relative_to(staging_dir).as_posix()
+        suffix = " (default)" if idx == 1 else ""
+        summary = _format_core_dir_summary(cand)
+        extra = f" [{summary}]" if summary else ""
+        print(f"  [{idx}] {rel}{suffix}{extra}")
+
+    while True:
+        try:
+            choice = input(f"Select profile [1-{len(candidates)}, Enter=1, s=skip]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if choice == "":
+            return candidates[0]
+        if choice in ("s", "skip", "q", "cancel"):
+            return None
+        if choice.isdigit():
+            num = int(choice)
+            if 1 <= num <= len(candidates):
+                return candidates[num - 1]
+        print(f"Please enter a number between 1 and {len(candidates)}, Enter for default, or 's' to skip.")
+
+
+def _prompt_core_variant_tk(
+    parent: Any,
+    remote: RemoteCore,
+    candidates: list[Path],
+    staging_dir: Path,
+    readme: tuple[str, str] | None,
+) -> Path | None:
+    """Thread-safe Tkinter dialog prompting the user to pick among multiple core profiles."""
+    import tkinter as tk
+    import tkinter.font as tkfont
+    from tkinter import scrolledtext, ttk
+
+    done_event = threading.Event()
+    selection: list[Path | None] = [None]
+
+    def _open_dialog() -> None:
+        try:
+            if not parent.winfo_exists():
+                done_event.set()
+                return
+
+            bg_main = "#f4f6f9"
+            card_bg = "#ffffff"
+            card_selected = "#e8f1ff"
+            card_border = "#d9e0ea"
+            accent_blue = "#1d63ed"
+            text_dark = "#18202c"
+            text_muted = "#5a6577"
+
+            families = set(tkfont.families())
+            title_font = "Segoe UI" if "Segoe UI" in families else "TkDefaultFont"
+            mono_font = (
+                "Consolas" if "Consolas" in families
+                else "Menlo" if "Menlo" in families
+                else "DejaVu Sans Mono" if "DejaVu Sans Mono" in families
+                else "TkFixedFont"
             )
 
-    scored.sort(key=lambda item: (item[2], item[3]))
-    return scored[0][0]
+            dlg = tk.Toplevel(parent)
+            dlg.title(f"Select Core Profile — {remote.name}")
+            dlg.geometry("740x560")
+            dlg.minsize(540, 400)
+            dlg.configure(bg=bg_main)
+            dlg.transient(parent)
+            dlg.grab_set()
+
+            header = tk.Frame(dlg, bg=bg_main, padx=16, pady=12)
+            header.pack(fill="x")
+            tk.Label(
+                header,
+                text=f"Multiple core profiles found for {remote.name} ({remote.core_id})",
+                font=(title_font, 12, "bold"),
+                bg=bg_main,
+                fg=text_dark,
+                anchor="w",
+                justify="left",
+            ).pack(fill="x")
+            tk.Label(
+                header,
+                text=f"Choose which folder to install into ./cores/{remote.core_id}/:",
+                font=("TkDefaultFont", 9),
+                bg=bg_main,
+                fg=text_muted,
+                anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+
+            options_frame = tk.Frame(dlg, bg=bg_main, padx=16)
+            options_frame.pack(fill="x", pady=(0, 10))
+
+            selected_idx = tk.IntVar(value=0)
+            option_rows: list[tuple[tk.Frame, list[tk.Widget]]] = []
+
+            def _refresh_option_styles(*_args: Any) -> None:
+                cur = selected_idx.get()
+                for i, (row_frame, row_widgets) in enumerate(option_rows):
+                    is_sel = i == cur
+                    bg = card_selected if is_sel else card_bg
+                    row_frame.configure(
+                        bg=bg,
+                        highlightbackground=accent_blue if is_sel else card_border,
+                        highlightthickness=2 if is_sel else 1,
+                    )
+                    for w in row_widgets:
+                        if isinstance(w, tk.Radiobutton):
+                            w.configure(bg=bg, activebackground=bg)
+                        else:
+                            w.configure(bg=bg)
+
+            for idx, cand in enumerate(candidates):
+                rel = cand.relative_to(staging_dir).as_posix()
+                label_text = f"{rel}  (Default)" if idx == 0 else rel
+                summary = _format_core_dir_summary(cand)
+
+                row = tk.Frame(
+                    options_frame,
+                    bg=card_bg,
+                    highlightbackground=card_border,
+                    highlightthickness=1,
+                    padx=10,
+                    pady=6,
+                )
+                row.pack(fill="x", pady=(0, 6))
+
+                rb = tk.Radiobutton(
+                    row,
+                    text=label_text,
+                    variable=selected_idx,
+                    value=idx,
+                    bg=card_bg,
+                    activebackground=card_bg,
+                    fg=text_dark,
+                    font=("TkDefaultFont", 10, "bold"),
+                    anchor="w",
+                )
+                rb.pack(fill="x", anchor="w")
+
+                widgets: list[tk.Widget] = [rb]
+                if summary:
+                    sub = tk.Label(
+                        row,
+                        text=summary,
+                        bg=card_bg,
+                        fg=text_muted,
+                        font=("TkDefaultFont", 8),
+                        anchor="w",
+                    )
+                    sub.pack(fill="x", padx=(22, 0))
+                    widgets.append(sub)
+                    sub.bind("<Button-1>", lambda _e, i=idx: selected_idx.set(i))
+
+                row.bind("<Button-1>", lambda _e, i=idx: selected_idx.set(i))
+                option_rows.append((row, widgets))
+
+            selected_idx.trace_add("write", _refresh_option_styles)
+            _refresh_option_styles()
+
+            readme_frame = tk.Frame(dlg, bg=bg_main, padx=16)
+            readme_frame.pack(fill="both", expand=True)
+
+            if readme:
+                readme_path, readme_text = readme
+                readme_heading = f"Archive Guidance ({readme_path}):"
+            else:
+                readme_heading = "Archive Guidance (No README file found in archive):"
+                readme_text = "No README file was found in this archive. Select the profile folder above to install."
+
+            tk.Label(
+                readme_frame,
+                text=readme_heading,
+                font=("TkDefaultFont", 9, "bold"),
+                bg=bg_main,
+                fg=text_dark,
+                anchor="w",
+            ).pack(fill="x", pady=(0, 4))
+
+            readme_box = scrolledtext.ScrolledText(
+                readme_frame,
+                wrap="word",
+                font=(mono_font, 9),
+                bg=card_bg,
+                fg=text_dark,
+                padx=8,
+                pady=6,
+            )
+            readme_box.insert("1.0", readme_text)
+            readme_box.configure(state="disabled")
+            readme_box.pack(fill="both", expand=True)
+
+            btn_bar = tk.Frame(dlg, bg=bg_main, padx=16, pady=12)
+            btn_bar.pack(fill="x")
+
+            def _confirm(_event: Any = None) -> None:
+                idx = selected_idx.get()
+                if 0 <= idx < len(candidates):
+                    selection[0] = candidates[idx]
+                dlg.destroy()
+
+            def _cancel(_event: Any = None) -> None:
+                selection[0] = None
+                dlg.destroy()
+
+            ttk.Button(btn_bar, text="Install Selected Profile", command=_confirm).pack(side="right", padx=(8, 0))
+            ttk.Button(btn_bar, text="Skip / Cancel", command=_cancel).pack(side="right")
+
+            dlg.protocol("WM_DELETE_WINDOW", _cancel)
+            dlg.bind("<Return>", _confirm)
+            dlg.bind("<Escape>", _cancel)
+            dlg.lift()
+            try:
+                dlg.focus_force()
+            except tk.TclError:
+                dlg.focus_set()
+            dlg.wait_window()
+        except tk.TclError:
+            selection[0] = None
+        finally:
+            done_event.set()
+
+    if threading.current_thread() is threading.main_thread():
+        _open_dialog()
+    else:
+        parent.after(0, _open_dialog)
+        done_event.wait()
+    return selection[0]
 
 
 def _replace_dir_atomically(source_root: Path, target_dir: Path) -> None:
@@ -826,6 +1157,7 @@ def install_or_update_core(
     remote: RemoteCore,
     existing: InstalledCore | None,
     log_fn: Callable[[str], None] = print,
+    choose_core_fn: Callable[[RemoteCore, list[Path], Path, tuple[str, str] | None], Path | None] | None = None,
 ) -> bool:
     """Downloads the archive, extracts only the validated core folder, and installs it into ./cores/<core_id>/."""
     if not is_valid_core_id(remote.core_id):
@@ -881,7 +1213,25 @@ def install_or_update_core(
             _safe_extract_zip(tmp_archive, staging_dir)
         else:
             _safe_extract_tar(tmp_archive, staging_dir)
-        source_root = _resolve_extracted_core_root(staging_dir, remote.core_id)
+
+        candidates = _resolve_extracted_core_candidates(staging_dir, remote.core_id)
+        if len(candidates) > 1:
+            rel_paths = [c.relative_to(staging_dir).as_posix() for c in candidates]
+            if choose_core_fn is not None:
+                readme = _find_archive_readme(staging_dir)
+                chosen = choose_core_fn(remote, candidates, staging_dir, readme)
+                if chosen is None:
+                    log_fn(f"[!] Skipped {remote.core_id}: profile selection cancelled.")
+                    return False
+                if chosen not in candidates:
+                    raise RuntimeError(f"Selected profile '{chosen}' is not a valid candidate for '{remote.core_id}'")
+                source_root = chosen
+            else:
+                log_fn(f"[i] Multiple core profiles found ({', '.join(rel_paths)}); using default '{rel_paths[0]}'.")
+                source_root = candidates[0]
+        else:
+            source_root = candidates[0]
+
         rel_source = source_root.relative_to(staging_dir).as_posix()
         if rel_source != ".":
             log_fn(f"Selected core folder '{rel_source}' from archive.")
@@ -1067,9 +1417,16 @@ def launch_gui() -> None:
         return False
 
     def _on_mousewheel(event) -> None:
-        # Let the log ScrolledText handle its own mousewheel scrolling
-        if _widget_inside(getattr(event, "widget", None), log_box):
-            return
+        # Let Text widgets (log_box, README dialogs) and modal dialogs handle their own scrolling
+        widget = getattr(event, "widget", None)
+        if widget is not None:
+            if _widget_inside(widget, log_box) or isinstance(widget, tk.Text):
+                return
+            try:
+                if widget.winfo_toplevel() is not root:
+                    return
+            except tk.TclError:
+                return
         if getattr(event, "num", None) == 4:
             canvas.yview_scroll(-3, "units")
         elif getattr(event, "num", None) == 5:
@@ -1363,12 +1720,25 @@ def launch_gui() -> None:
             installed_now = scan_installed_cores()
             succeeded_ids: list[str] = []
             failed_ids: list[str] = []
+            def _choose_profile(
+                remote: RemoteCore,
+                candidates: list[Path],
+                staging_dir: Path,
+                readme: tuple[str, str] | None,
+            ) -> Path | None:
+                return _prompt_core_variant_tk(root, remote, candidates, staging_dir, readme)
+
             for item in chosen:
                 if not item.remote:
                     append_log(f"[!] '{item.core_id}' is local-only and not listed on cores.gamebub.net.")
                     failed_ids.append(item.core_id)
                     continue
-                if install_or_update_core(item.remote, installed_now.get(item.core_id), log_fn=append_log):
+                if install_or_update_core(
+                    item.remote,
+                    installed_now.get(item.core_id),
+                    log_fn=append_log,
+                    choose_core_fn=_choose_profile,
+                ):
                     succeeded_ids.append(item.core_id)
                 else:
                     failed_ids.append(item.core_id)
@@ -1390,8 +1760,8 @@ def launch_gui() -> None:
                 set_busy(False)
                 if failed_ids:
                     messagebox.showwarning(
-                        "Completed with Errors",
-                        f"Installed/updated {len(succeeded_ids)} core(s); {len(failed_ids)} failed. See log for details.",
+                        "Completed with Notices",
+                        f"Installed/updated {len(succeeded_ids)} core(s); {len(failed_ids)} skipped or failed. See log for details.",
                     )
                 else:
                     messagebox.showinfo(
@@ -1472,9 +1842,10 @@ def main() -> int:
         if not updates:
             print("All installed cores are up to date.")
             return 0
+        cli_chooser = _prompt_core_variant_cli if (sys.stdin.isatty() and sys.stdout.isatty()) else None
         failures = 0
         for item in updates:
-            if not install_or_update_core(item.remote, item.installed):
+            if not install_or_update_core(item.remote, item.installed, choose_core_fn=cli_chooser):
                 failures += 1
         return 1 if failures else 0
 

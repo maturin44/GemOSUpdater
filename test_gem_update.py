@@ -163,7 +163,14 @@ class ArchiveSecurityAndInstallTests(unittest.TestCase):
                 zf.writestr(name, content)
         return buf.getvalue()
 
-    def _run_install(self, sd: Path, core_id: str, payload: bytes, filename: str = "core.zip") -> tuple[bool, list[str]]:
+    def _run_install(
+        self,
+        sd: Path,
+        core_id: str,
+        payload: bytes,
+        filename: str = "core.zip",
+        choose_core_fn=None,
+    ) -> tuple[bool, list[str]]:
         remote = gu.RemoteCore(
             core_id=core_id,
             name=core_id,
@@ -180,7 +187,7 @@ class ArchiveSecurityAndInstallTests(unittest.TestCase):
             mock.patch.object(gu, "STATE_FILE", sd / ".gamebub_cores_state.json"),
             mock.patch.object(gu, "fetch_url_bytes_and_name", return_value=(payload, remote.download_url, filename)),
         ):
-            ok = gu.install_or_update_core(remote, None, log_fn=logs.append)
+            ok = gu.install_or_update_core(remote, None, log_fn=logs.append, choose_core_fn=choose_core_fn)
         return ok, logs
 
     def test_extracts_only_cores_folder_and_discards_docs_and_source(self) -> None:
@@ -411,6 +418,115 @@ class ArchiveSecurityAndInstallTests(unittest.TestCase):
             ok, _ = self._run_install(sd, "ToadyM.PcEngine", zip_bytes)
             self.assertTrue(ok)
             self.assertEqual((sd / "cores" / "ToadyM.PcEngine" / "PcEngine.bit").read_bytes(), b"RELEASE")
+
+    def test_prompts_with_readme_when_multiple_profiles_match_and_installs_user_choice(self) -> None:
+        readme_body = (
+            "Choose ONE folder:\n"
+            "- cores/Retro-Bub.GG: stock firmware\n"
+            "- retrobub-firmware/cores/Retro-Bub.GG: custom firmware with cheats\n"
+        )
+        zip_bytes = self._make_zip({
+            "README.txt": readme_body,
+            "BUILD.json": "{}",
+            "cores/Retro-Bub.GG/core.json": json.dumps({"metadata": {"id": "Retro-Bub.GG", "version": "0.5.4"}}),
+            "cores/Retro-Bub.GG/gg-gamebub_rev4.bit": b"STOCK_BIT",
+            "retrobub-firmware/cores/Retro-Bub.GG/core.json": json.dumps({"metadata": {"id": "Retro-Bub.GG", "version": "0.5.4"}}),
+            "retrobub-firmware/cores/Retro-Bub.GG/gg-gamebub_rev4.bit": b"CUSTOM_BIT",
+            "retrobub-firmware/cores/Retro-Bub.GG/files.json": '{"cheats": true}',
+        })
+        captured: dict[str, object] = {}
+
+        def _chooser(remote, candidates, staging_dir, readme):
+            captured["rel_paths"] = [c.relative_to(staging_dir).as_posix() for c in candidates]
+            captured["readme"] = readme
+            return candidates[1]
+
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "Retro-Bub.GG", zip_bytes, choose_core_fn=_chooser)
+            self.assertTrue(ok)
+            self.assertEqual(
+                captured["rel_paths"],
+                ["cores/Retro-Bub.GG", "retrobub-firmware/cores/Retro-Bub.GG"],
+            )
+            self.assertEqual(captured["readme"], ("README.txt", readme_body.strip()))
+            installed_dir = sd / "cores" / "Retro-Bub.GG"
+            self.assertEqual((installed_dir / "gg-gamebub_rev4.bit").read_bytes(), b"CUSTOM_BIT")
+            self.assertTrue((installed_dir / "files.json").exists())
+            self.assertFalse((installed_dir / "README.txt").exists())
+
+    def test_cancelling_profile_selection_skips_install_and_preserves_existing_core(self) -> None:
+        zip_bytes = self._make_zip({
+            "README.TXT": "Two profiles",
+            "cores/Retro-Bub.GG/core.json": json.dumps({"metadata": {"id": "Retro-Bub.GG"}}),
+            "cores/Retro-Bub.GG/gg.bit": b"STOCK",
+            "retrobub-firmware/cores/Retro-Bub.GG/core.json": json.dumps({"metadata": {"id": "Retro-Bub.GG"}}),
+            "retrobub-firmware/cores/Retro-Bub.GG/gg.bit": b"CUSTOM",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            existing = sd / "cores" / "Retro-Bub.GG"
+            existing.mkdir(parents=True)
+            (existing / "gg.bit").write_bytes(b"ORIGINAL")
+            (existing / "core.json").write_text("{}", encoding="utf-8")
+
+            ok, logs = self._run_install(
+                sd,
+                "Retro-Bub.GG",
+                zip_bytes,
+                choose_core_fn=lambda _r, _c, _s, _rm: None,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("cancelled" in line.lower() for line in logs))
+            self.assertEqual((existing / "gg.bit").read_bytes(), b"ORIGINAL")
+
+    def test_does_not_prompt_for_multi_core_zip_with_distinct_core_ids(self) -> None:
+        zip_bytes = self._make_zip({
+            "INSTALL.txt": "Install instructions",
+            "cores/apolkosnik.Minimig/core.json": json.dumps({"metadata": {"id": "apolkosnik.Minimig"}}),
+            "cores/apolkosnik.Minimig/minimig.bit": b"MINIMIG",
+            "cores/apolkosnik.Minimig040/core.json": json.dumps({"metadata": {"id": "apolkosnik.Minimig040"}}),
+            "cores/apolkosnik.Minimig040/minimig040.bit": b"MINIMIG040",
+        })
+        called = False
+
+        def _unexpected_chooser(*_args):
+            nonlocal called
+            called = True
+            return None
+
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            ok, _ = self._run_install(sd, "apolkosnik.Minimig040", zip_bytes, choose_core_fn=_unexpected_chooser)
+            self.assertTrue(ok)
+            self.assertFalse(called)
+            self.assertTrue((sd / "cores" / "apolkosnik.Minimig040" / "minimig040.bit").exists())
+
+    def test_find_archive_readme_prefers_root_readme_over_nested_or_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "INSTALL.txt").write_text("install text", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "README.md").write_text("nested readme", encoding="utf-8")
+            (root / "README.TXT").write_text("root readme guidance", encoding="utf-8")
+            found = gu._find_archive_readme(root)
+            self.assertEqual(found, ("README.TXT", "root readme guidance"))
+
+    def test_cli_profile_chooser_selects_choice_default_and_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c1 = root / "cores" / "Retro-Bub.GG"
+            c2 = root / "retrobub-firmware" / "cores" / "Retro-Bub.GG"
+            c1.mkdir(parents=True)
+            c2.mkdir(parents=True)
+            remote = gu.RemoteCore("Retro-Bub.GG", "Game Gear", "Florin", "0.5.4", "2026-11-25", "")
+
+            with mock.patch("builtins.input", side_effect=["2"]), mock.patch("builtins.print"):
+                self.assertEqual(gu._prompt_core_variant_cli(remote, [c1, c2], root, ("README.txt", "guide")), c2)
+            with mock.patch("builtins.input", side_effect=[""]), mock.patch("builtins.print"):
+                self.assertEqual(gu._prompt_core_variant_cli(remote, [c1, c2], root, None), c1)
+            with mock.patch("builtins.input", side_effect=["s"]), mock.patch("builtins.print"):
+                self.assertIsNone(gu._prompt_core_variant_cli(remote, [c1, c2], root, None))
 
 
 if __name__ == "__main__":

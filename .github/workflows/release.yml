@@ -6,7 +6,6 @@ on:
       - main
     paths:
       - "gem-update.py"
-      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
@@ -46,7 +45,7 @@ jobs:
       - name: Build GemOSUpdater.exe
         run: pyinstaller --noconfirm --onefile --windowed --name GemOSUpdater gem-update.py
 
-      - name: Verify build output and copy to repo root
+      - name: Verify build output
         shell: pwsh
         run: |
           $exe = "dist/GemOSUpdater.exe"
@@ -54,28 +53,9 @@ jobs:
             Write-Error "Expected $exe to exist after PyInstaller build."
             exit 1
           }
-          Copy-Item -Force $exe "GemOSUpdater.exe"
-          $item = Get-Item "GemOSUpdater.exe"
-          $hash = (Get-FileHash "GemOSUpdater.exe" -Algorithm SHA256).Hash
+          $item = Get-Item $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
           Write-Host "Built $($item.FullName) ($($item.Length) bytes, SHA256=$hash)"
-
-      - name: Commit updated GemOSUpdater.exe to repository root
-        shell: pwsh
-        run: |
-          $ver = "${{ steps.version.outputs.version }}"
-          git add GemOSUpdater.exe
-          git diff --cached --quiet
-          if ($LASTEXITCODE -ne 0) {
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            $srcShort = $env:GITHUB_SHA.Substring(0, 7)
-            git commit -m "chore: update GemOSUpdater.exe for v$ver ($srcShort) [skip ci]"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git push origin "HEAD:$env:GITHUB_REF"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "GemOSUpdater.exe at repository root is already up to date."
-          }
 
       - name: Create GitHub Release
         shell: pwsh
@@ -95,7 +75,7 @@ jobs:
               $tag = "$tag-r$env:GITHUB_RUN_NUMBER"
             }
           }
-          gh release create $tag "GemOSUpdater.exe" "gem-update.py" `
+          gh release create $tag "dist/GemOSUpdater.exe" "gem-update.py" `
             --target $releaseSha `
             --title "GemOSUpdater $tag" `
             --generate-notes `

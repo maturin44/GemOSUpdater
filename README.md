@@ -6,7 +6,7 @@ Point-and-click desktop updater for Game Bub FPGA cores. Place it on your microS
 
 ---
 
-# Game Bub Core Updater v1.2
+# Game Bub Core Updater v1.2.1
 
 A simple, point-and-click desktop utility for managing **Game Bub** FPGA cores directly on your microSD card. It fetches the latest core directory from [cores.gamebub.net](https://cores.gamebub.net/), compares installed versions and update dates, and automatically downloads, extracts, and organizes cores into your `/cores` folder.
 

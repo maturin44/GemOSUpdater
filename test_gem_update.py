@@ -70,6 +70,90 @@ class DirectoryParsingTests(unittest.TestCase):
         cores = gu.parse_remote_directory(blob)
         self.assertEqual([c.core_id for c in cores], ["author.Good"])
 
+    def test_parse_html_author_with_digits_not_mistaken_for_version(self) -> None:
+        html = """
+        <html><body><table id="cores-table">
+          <thead><tr><th>Core</th><th>Author</th><th>Version</th><th>Date</th><th class="col-actions"></th></tr></thead>
+          <tbody>
+            <tr>
+              <td class="col-core"><div class="core-name">Sega Mega Drive</div><div class="core-id">Maturin44.MegaDrive</div></td>
+              <td class="col-author">Maturin44</td>
+              <td class="col-version"><a href="https://github.com/maturin44/md/releases/tag/v0.1.0">0.1.0</a></td>
+              <td class="col-date">—</td>
+              <td class="col-actions"><a href="https://github.com/maturin44/md/releases/download/v0.1.0/md.zip">DL</a></td>
+            </tr>
+            <tr>
+              <td class="col-core"><div class="core-name">3DO</div><div class="core-id">apolkosnik.3DO</div></td>
+              <td class="col-author">srg320, apolkosnik</td>
+              <td class="col-version"><a href="https://github.com/apolkosnik/3do/releases/tag/v0.11.0">0.11.0</a></td>
+              <td class="col-date">2026-11-19</td>
+              <td class="col-actions"><a href="https://github.com/apolkosnik/3do/releases/download/v0.11.0/3do.zip">DL</a></td>
+            </tr>
+            <tr>
+              <td class="col-core"><div class="core-name">Boogie Wings (DECO-16)</div><div class="core-id">yank.BoogieWings</div></td>
+              <td class="col-author">rmonic79, yank</td>
+              <td class="col-version"><a href="https://github.com/yank/bw/releases/tag/v1.0.0">1.0.0</a></td>
+              <td class="col-date">2026-12-04</td>
+              <td class="col-actions"><a href="https://github.com/yank/bw/releases/download/v1.0.0/bw.zip">DL</a></td>
+            </tr>
+          </tbody>
+        </table></body></html>
+        """
+        by_id = {c.core_id: c for c in gu.parse_remote_directory(html, "https://cores.gamebub.net/")}
+        self.assertEqual(by_id["Maturin44.MegaDrive"].author, "Maturin44")
+        self.assertEqual(by_id["Maturin44.MegaDrive"].version, "0.1.0")
+        self.assertEqual(by_id["Maturin44.MegaDrive"].updated_date, "")
+        self.assertEqual(by_id["apolkosnik.3DO"].author, "srg320, apolkosnik")
+        self.assertEqual(by_id["apolkosnik.3DO"].version, "0.11.0")
+        self.assertEqual(by_id["yank.BoogieWings"].author, "rmonic79, yank")
+        self.assertEqual(by_id["yank.BoogieWings"].version, "1.0.0")
+
+    def test_parse_html_headerless_table_and_placeholder_version(self) -> None:
+        html = """
+        <html><body><table>
+          <tr>
+            <td><div>Sega Mega Drive</div><div>Maturin44.MegaDrive</div></td>
+            <td>Maturin44</td>
+            <td>0.1.0</td>
+            <td>2026-12-12</td>
+            <td><a href="/downloads/md.zip">Download</a></td>
+          </tr>
+          <tr>
+            <td><div>No Version Core</div><div>User99.NoVer</div></td>
+            <td>User99</td>
+            <td>—</td>
+            <td>—</td>
+            <td><a href="/downloads/nv.zip">Download</a></td>
+          </tr>
+        </table></body></html>
+        """
+        by_id = {c.core_id: c for c in gu.parse_remote_directory(html, "https://cores.gamebub.net/")}
+        self.assertEqual(by_id["Maturin44.MegaDrive"].author, "Maturin44")
+        self.assertEqual(by_id["Maturin44.MegaDrive"].version, "0.1.0")
+        self.assertEqual(by_id["User99.NoVer"].author, "User99")
+        self.assertEqual(by_id["User99.NoVer"].version, "0.0.0")
+
+    def test_parse_html_core_id_not_stolen_by_dotted_description(self) -> None:
+        html = """
+        <html><body><table>
+          <thead><tr><th>Core</th><th>Author</th><th>Version</th><th>Date</th></tr></thead>
+          <tbody><tr>
+            <td class="col-core">
+              <div class="core-name">Atari 2600</div>
+              <div class="core-desc">Supports e.g. foo.bar cartridge ROMs</div>
+              <div class="core-id">Wenwald.2600</div>
+            </td>
+            <td class="col-author">Wenwald</td>
+            <td class="col-version">1.3.0</td>
+            <td class="col-date">2026-11-20</td>
+          </tr></tbody>
+        </table></body></html>
+        """
+        cores = gu.parse_remote_directory(html, "https://cores.gamebub.net/")
+        self.assertEqual(len(cores), 1)
+        self.assertEqual(cores[0].core_id, "Wenwald.2600")
+        self.assertEqual(cores[0].version, "1.3.0")
+
 
 class ArchiveSecurityAndInstallTests(unittest.TestCase):
     def test_zip_slip_sibling_prefix_rejected(self) -> None:

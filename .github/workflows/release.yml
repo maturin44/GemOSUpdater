@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -60,9 +61,14 @@ jobs:
           Write-Host "Built $($item.FullName) ($($item.Length) bytes, SHA256=$hash)"
 
       - name: Commit updated GemOSUpdater.exe to repository root
+        id: commit_exe
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           $ver = "${{ steps.version.outputs.version }}"
+          $releaseSha = $env:GITHUB_SHA
           git add GemOSUpdater.exe
           git diff --cached --quiet
           if ($LASTEXITCODE -ne 0) {
@@ -72,19 +78,36 @@ jobs:
             git commit -m "chore: update GemOSUpdater.exe for v$ver ($srcShort) [skip ci]"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             git push origin "HEAD:$env:GITHUB_REF"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -eq 0) {
+              $releaseSha = (git rev-parse HEAD).Trim()
+            } else {
+              $branch = "chore/exe-v$ver"
+              Write-Host "Direct push to $env:GITHUB_REF declined by branch rules; pushing updated GemOSUpdater.exe to '$branch'."
+              git push --force origin "HEAD:refs/heads/$branch"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              gh pr create --base main --head $branch `
+                --title "chore: update GemOSUpdater.exe for v$ver ($srcShort)" `
+                --body "Automated Windows PyInstaller build of GemOSUpdater.exe for v$ver (from $srcShort)." *> $null
+              if ($LASTEXITCODE -eq 0) {
+                Write-Host "Opened PR from '$branch' into main."
+              } else {
+                Write-Host "Pushed updated GemOSUpdater.exe to '$branch' (open a PR from '$branch' into main to update root GemOSUpdater.exe)."
+              }
+            }
           } else {
             Write-Host "GemOSUpdater.exe at repository root is already up to date."
           }
+          "release_sha=$releaseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Create GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           $ver = "${{ steps.version.outputs.version }}"
-          $releaseSha = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $releaseSha = "${{ steps.commit_exe.outputs.release_sha }}"
+          if (-not $releaseSha) { $releaseSha = $env:GITHUB_SHA }
           $shortSha = $releaseSha.Substring(0, 7)
           $tag = "v$ver"
           gh release view $tag *> $null

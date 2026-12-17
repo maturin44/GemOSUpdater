@@ -98,6 +98,7 @@ jobs:
             Write-Host "GemOSUpdater.exe at repository root is already up to date."
           }
           "release_sha=$releaseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
 
       - name: Create GitHub Release
         shell: pwsh

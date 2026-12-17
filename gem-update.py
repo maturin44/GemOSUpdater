@@ -26,19 +26,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-__version__ = "1.2"
+__version__ = "1.2.1"
 
 DIRECTORY_URL = "https://cores.gamebub.net/"
 USER_AGENT = f"GemOSUpdater/{__version__} (+https://cores.gamebub.net/)"
 MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024  # 128 MiB safety cap
 ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tar.xz", ".7z")
 _IGNORED_ARCHIVE_DIRS = {"__macosx", ".git"}
+_TRACKED_CELL_FIELD_CLASSES = {"core-name", "core-desc", "core-id"}
+_PLACEHOLDER_VALUES = {"-", "—", "–", "n/a", "none", "unknown"}
 
 _CORE_ID_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CORE_ID_FIND_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)\b")
 _DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _DATE_FULL_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
-_VERSION_FULL_RE = re.compile(r"v?\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._-]+)?")
+_VERSION_FULL_RE = re.compile(r"(?:[vV]\d+(?:\.\d+)*|\d+(?:\.\d+)+)(?:[-+][A-Za-z0-9._-]+)?")
 _CONTENT_DISP_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
 _HTML_ARCHIVE_HREF_RE = re.compile(
     r"""href=["']([^"']+(?:\.zip|\.tar\.gz|\.tgz|\.tar\.bz2|\.tar\.xz|\.7z)[^"']*)["']""",
@@ -104,8 +106,12 @@ class _TableAndLinkParser(html.parser.HTMLParser):
         self.in_table = False
         self.in_row = False
         self.in_cell = False
+        self.current_cell_is_header = False
+        self.current_cell_classes: set[str] = set()
         self.current_cell_parts: list[str] = []
         self.current_cell_links: list[str] = []
+        self.current_cell_fields: dict[str, list[str]] = {}
+        self._cell_class_stack: list[tuple[str, set[str]]] = []
         self.current_row: list[dict[str, Any]] = []
         self.rows: list[list[dict[str, Any]]] = []
         self.all_links: list[str] = []
@@ -119,6 +125,7 @@ class _TableAndLinkParser(html.parser.HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         low_tag = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        tag_classes = {c.lower() for c in attr_map.get("class", "").split() if c}
         if low_tag == "script":
             self._in_script = True
         elif low_tag == "a" and "href" in attr_map:
@@ -133,17 +140,23 @@ class _TableAndLinkParser(html.parser.HTMLParser):
             self.current_row = []
         elif low_tag in ("td", "th") and self.in_row:
             self.in_cell = True
+            self.current_cell_is_header = low_tag == "th"
+            self.current_cell_classes = tag_classes
             self.current_cell_parts = []
             self.current_cell_links = []
-        elif low_tag in self.BLOCK_TAGS and self.in_cell:
-            self._push_line_break()
+            self.current_cell_fields = {}
+            self._cell_class_stack = []
+        elif self.in_cell:
+            tracked = tag_classes & _TRACKED_CELL_FIELD_CLASSES
+            if tracked:
+                self._cell_class_stack.append((low_tag, tracked))
+            if low_tag in self.BLOCK_TAGS:
+                self._push_line_break()
 
     def handle_endtag(self, tag: str) -> None:
         low_tag = tag.lower()
         if low_tag == "script":
             self._in_script = False
-        elif low_tag in self.BLOCK_TAGS and self.in_cell:
-            self._push_line_break()
         elif low_tag in ("td", "th") and self.in_cell:
             raw_joined = "".join(self.current_cell_parts)
             lines = [
@@ -152,12 +165,28 @@ class _TableAndLinkParser(html.parser.HTMLParser):
             ]
             lines = [ln for ln in lines if ln]
             flat_text = " ".join(lines).strip()
+            fields = {
+                cls: " ".join("".join(parts).split()).strip()
+                for cls, parts in self.current_cell_fields.items()
+                if "".join(parts).strip()
+            }
             self.current_row.append({
                 "text": flat_text,
                 "lines": lines,
                 "links": list(self.current_cell_links),
+                "is_header": self.current_cell_is_header,
+                "classes": set(self.current_cell_classes),
+                "fields": fields,
             })
             self.in_cell = False
+            self._cell_class_stack = []
+        elif self.in_cell:
+            if low_tag in self.BLOCK_TAGS:
+                self._push_line_break()
+            for idx in range(len(self._cell_class_stack) - 1, -1, -1):
+                if self._cell_class_stack[idx][0] == low_tag:
+                    del self._cell_class_stack[idx]
+                    break
         elif low_tag == "tr" and self.in_row:
             if any(c["text"] or c["links"] for c in self.current_row):
                 self.rows.append(self.current_row)
@@ -170,6 +199,9 @@ class _TableAndLinkParser(html.parser.HTMLParser):
             self.script_texts.append(data)
         if self.in_cell:
             self.current_cell_parts.append(data)
+            for _tag, classes in self._cell_class_stack:
+                for cls in classes:
+                    self.current_cell_fields.setdefault(cls, []).append(data)
 
 
 def is_valid_core_id(core_id: str) -> bool:
@@ -365,6 +397,117 @@ def _pick_download_link(row_links: list[str]) -> str | None:
     return row_links[0]
 
 
+def _clean_version_text(text: str) -> str:
+    """Normalizes a version string from a table cell, returning empty string for placeholders."""
+    val = (text or "").strip()
+    if not val or val.lower() in _PLACEHOLDER_VALUES:
+        return ""
+    return re.sub(r"^[vV](?=\d)", "", val)
+
+
+def _detect_header_columns(row: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Returns a column-role map if row is a table header row, otherwise None."""
+    if not row:
+        return None
+    header_aliases = {
+        "core": "core",
+        "name": "core",
+        "core id": "core_id",
+        "id": "core_id",
+        "author": "author",
+        "authors": "author",
+        "creator": "author",
+        "maintainer": "author",
+        "developer": "author",
+        "version": "version",
+        "ver": "version",
+        "latest": "version",
+        "latest version": "version",
+        "release": "version",
+        "date": "date",
+        "updated": "date",
+        "last updated": "date",
+        "release date": "date",
+        "released": "date",
+        "download": "actions",
+        "links": "actions",
+        "actions": "actions",
+    }
+    detected: dict[str, int] = {}
+    for idx, cell in enumerate(row):
+        label = cell.get("text", "").strip().lower()
+        role = header_aliases.get(label)
+        if not role:
+            classes = cell.get("classes", set())
+            for cls_name, cls_role in (
+                ("col-core", "core"),
+                ("col-author", "author"),
+                ("col-version", "version"),
+                ("col-date", "date"),
+                ("col-actions", "actions"),
+            ):
+                if cls_name in classes:
+                    role = cls_role
+                    break
+        if role and role not in detected:
+            detected[role] = idx
+
+    all_th = all(cell.get("is_header") for cell in row)
+    if all_th:
+        return detected
+    if len(detected) >= 2 and "version" in detected and not any(
+        _CORE_ID_FIND_RE.search(cell.get("text", "")) for cell in row
+    ):
+        return detected
+    return None
+
+
+def _extract_row_core_id(
+    row: list[dict[str, Any]],
+    role_to_idx: dict[str, int],
+    joined: str,
+) -> str | None:
+    """Extracts the core ID from semantic HTML fields, a dedicated ID column, standalone lines, or fallback regex."""
+    for cell in row:
+        cid = cell.get("fields", {}).get("core-id", "").strip()
+        if cid and is_valid_core_id(cid):
+            return cid
+
+    cid_idx = role_to_idx.get("core_id")
+    if cid_idx is not None and 0 <= cid_idx < len(row):
+        cid = row[cid_idx].get("text", "").strip()
+        if cid and is_valid_core_id(cid):
+            return cid
+
+    core_idx = role_to_idx.get("core", 0)
+    if 0 <= core_idx < len(row):
+        for line in row[core_idx].get("lines", []):
+            cand = line.strip()
+            if (
+                "." in cand
+                and is_valid_core_id(cand)
+                and _CORE_ID_FIND_RE.fullmatch(cand)
+                and not _VERSION_FULL_RE.fullmatch(cand)
+            ):
+                return cand
+
+    id_match = None
+    for m in _CORE_ID_FIND_RE.finditer(joined):
+        candidate = m.group(1)
+        left, right = candidate.split(".", 1)
+        if left and right and not right.isdigit():
+            id_match = m
+            break
+        if left and right and not id_match:
+            id_match = m
+
+    if id_match:
+        cid = id_match.group(1)
+        if is_valid_core_id(cid):
+            return cid
+    return None
+
+
 def parse_remote_directory(text: str, base_url: str = DIRECTORY_URL) -> list[RemoteCore]:
     """Parses cores from raw JSON or HTML directory text."""
     stripped = text.lstrip()
@@ -381,7 +524,13 @@ def parse_remote_directory(text: str, base_url: str = DIRECTORY_URL) -> list[Rem
     parser.feed(text)
 
     cores_by_id: dict[str, RemoteCore] = {}
+    col_map: dict[str, int] = {}
     for row in parser.rows:
+        header_cols = _detect_header_columns(row)
+        if header_cols is not None:
+            col_map = header_cols
+            continue
+
         cells = [c["text"] for c in row]
         row_links = [lnk for c in row for lnk in c["links"]]
         joined = " | ".join(cells)
@@ -390,45 +539,73 @@ def parse_remote_directory(text: str, base_url: str = DIRECTORY_URL) -> list[Rem
         if "core id" in lower_joined and "version" in lower_joined:
             continue
 
-        id_match = None
-        for m in _CORE_ID_FIND_RE.finditer(joined):
-            candidate = m.group(1)
-            left, right = candidate.split(".", 1)
-            if left and right and not right.isdigit():
-                id_match = m
-                break
-            if left and right and not id_match:
-                id_match = m
+        role_to_idx = dict(col_map)
+        for idx, cell in enumerate(row):
+            classes = cell.get("classes", set())
+            for cls_name, cls_role in (
+                ("col-core", "core"),
+                ("col-author", "author"),
+                ("col-version", "version"),
+                ("col-date", "date"),
+                ("col-actions", "actions"),
+            ):
+                if cls_name in classes:
+                    role_to_idx[cls_role] = idx
 
-        if not id_match:
+        core_id = _extract_row_core_id(row, role_to_idx, joined)
+        if not core_id:
             continue
 
-        core_id = id_match.group(1)
-        if not is_valid_core_id(core_id):
-            continue
+        core_idx = role_to_idx.get("core", 0)
+        core_cell = row[core_idx] if 0 <= core_idx < len(row) else {"text": core_id, "lines": [core_id], "fields": {}}
+        fields = core_cell.get("fields", {})
+        if fields.get("core-name"):
+            name = fields["core-name"]
+            description = fields.get("core-desc") or "FPGA core for Game Bub."
+        else:
+            name, description = _split_title_and_description_from_lines(
+                core_cell.get("lines", []),
+                core_cell.get("text", core_id),
+                core_id,
+            )
 
-        first_cell = row[0] if row else {"text": core_id, "lines": [core_id]}
-        name, description = _split_title_and_description_from_lines(
-            first_cell.get("lines", []),
-            first_cell.get("text", core_id),
-            core_id,
-        )
-        author = core_id.split(".", 1)[0]
+        author = ""
         version = ""
         updated_date = ""
 
-        for idx, cell in enumerate(cells[1:], start=1):
-            c_clean = cell.strip()
-            if not c_clean or c_clean == core_id:
+        author_idx = role_to_idx.get("author")
+        if author_idx is not None and 0 <= author_idx < len(cells):
+            cand_author = cells[author_idx].strip()
+            if cand_author and cand_author.lower() not in _PLACEHOLDER_VALUES:
+                author = cand_author
+
+        version_idx = role_to_idx.get("version")
+        if version_idx is not None and 0 <= version_idx < len(cells):
+            version = _clean_version_text(cells[version_idx])
+
+        date_idx = role_to_idx.get("date")
+        if date_idx is not None and 0 <= date_idx < len(cells):
+            m_date = _DATE_RE.search(cells[date_idx])
+            if m_date:
+                updated_date = m_date.group(1)
+
+        assigned_indices = set(role_to_idx.values())
+        assigned_indices.add(core_idx)
+        for idx, cell_text in enumerate(cells):
+            if idx in assigned_indices:
                 continue
-            if _DATE_FULL_RE.fullmatch(c_clean):
+            c_clean = cell_text.strip()
+            if not c_clean or c_clean == core_id or c_clean.lower() in _PLACEHOLDER_VALUES:
+                continue
+            if _DATE_FULL_RE.fullmatch(c_clean) and not updated_date:
                 updated_date = c_clean
             elif _VERSION_FULL_RE.fullmatch(c_clean) and not version:
-                version = c_clean.lstrip("vV")
-            elif idx == 1 and not re.search(r"\d", c_clean):
+                version = _clean_version_text(c_clean)
+            elif idx == 1 and not author and "author" not in role_to_idx:
                 author = c_clean
-            elif len(c_clean) <= 24 and not re.search(r"\s{2,}", c_clean) and not version and re.search(r"\d", c_clean):
-                version = c_clean.lstrip("vV")
+
+        if not author:
+            author = core_id.split(".", 1)[0] if "." in core_id else ""
 
         dl_url = _pick_download_link(row_links)
 

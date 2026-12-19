@@ -29,6 +29,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install build and test dependencies
+        run: python -m pip install --upgrade pip pillow pyinstaller
+
       - name: Run unit tests
         run: python -m unittest -v test_gem_update.py
 
@@ -41,11 +44,8 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Detected GemOSUpdater version: $ver"
 
-      - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller
-
       - name: Build GemOSUpdater.exe
-        run: pyinstaller --noconfirm --onefile --windowed --name GemOSUpdater gem-update.py
+        run: pyinstaller --noconfirm --onefile --windowed --hidden-import PIL.PngImagePlugin --hidden-import PIL.JpegImagePlugin --hidden-import PIL.WebPImagePlugin --name GemOSUpdater gem-update.py
 
       - name: Verify build output and copy to repo root
         shell: pwsh

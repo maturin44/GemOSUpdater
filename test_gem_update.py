@@ -499,6 +499,90 @@ class ArchiveSecurityAndInstallTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual((sd / "cores" / "ToadyM.PcEngine" / "PcEngine.bit").read_bytes(), b"RELEASE")
 
+    def test_update_existing_core_preserves_bios_and_replaces_renamed_bitstream(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            installed_dir = sd / "cores" / "ToadyM.PcEngine"
+            (installed_dir / "bios").mkdir(parents=True)
+            (installed_dir / "bitstreams").mkdir(parents=True)
+
+            # Pre-existing installed core + user BIOS files (both at root and inside subfolder) + old/nested .bit files
+            (installed_dir / "core.json").write_text(
+                json.dumps({"metadata": {"id": "ToadyM.PcEngine", "version": "1.0.0"}}),
+                encoding="utf-8",
+            )
+            (installed_dir / "files.json").write_text('{"old": true}', encoding="utf-8")
+            (installed_dir / "old_pce_v1.bit").write_bytes(b"OLD_BITSTREAM")
+            (installed_dir / "bitstreams" / "legacy.BIT").write_bytes(b"OLD_NESTED_BIT")
+            (installed_dir / "syscard3.pce").write_bytes(b"USER_BIOS_ROOT")
+            (installed_dir / "bios" / "gexpress.pce").write_bytes(b"USER_BIOS_SUBDIR")
+
+            dir_inode_before = installed_dir.stat().st_ino
+
+            # New core release with renamed bitstream, updated JSONs, and a bundled helper file inside bios/
+            zip_bytes = self._make_zip({
+                "cores/ToadyM.PcEngine/core.json": json.dumps({"metadata": {"id": "ToadyM.PcEngine", "version": "1.1.0"}}),
+                "cores/ToadyM.PcEngine/files.json": '{"old": false, "v": 2}',
+                "cores/ToadyM.PcEngine/PcEngine_v2.bit": b"NEW_BITSTREAM",
+                "cores/ToadyM.PcEngine/bios/README.txt": "place syscard3.pce here",
+            })
+
+            ok, _ = self._run_install(sd, "ToadyM.PcEngine", zip_bytes)
+            self.assertTrue(ok)
+
+            # Directory itself was updated in-place (not deleted and recreated)
+            self.assertEqual(installed_dir.stat().st_ino, dir_inode_before)
+
+            # User BIOS files are completely preserved
+            self.assertEqual((installed_dir / "syscard3.pce").read_bytes(), b"USER_BIOS_ROOT")
+            self.assertEqual((installed_dir / "bios" / "gexpress.pce").read_bytes(), b"USER_BIOS_SUBDIR")
+
+            # Core files were overwritten / added cleanly
+            self.assertEqual(json.loads((installed_dir / "core.json").read_text(encoding="utf-8"))["metadata"]["version"], "1.1.0")
+            self.assertEqual((installed_dir / "files.json").read_text(encoding="utf-8"), '{"old": false, "v": 2}')
+            self.assertEqual((installed_dir / "bios" / "README.txt").read_text(encoding="utf-8"), "place syscard3.pce here")
+
+            # Stale .bit files were removed so only the new bitstream exists
+            bit_files = sorted(p.relative_to(installed_dir).as_posix() for p in installed_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".bit")
+            self.assertEqual(bit_files, ["PcEngine_v2.bit"])
+            self.assertEqual((installed_dir / "PcEngine_v2.bit").read_bytes(), b"NEW_BITSTREAM")
+
+            # No leftover temp backup folder
+            self.assertFalse((sd / "cores" / ".tmp_backup_ToadyM.PcEngine").exists())
+
+    def test_in_place_update_rolls_back_bitstream_and_preserves_bios_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "author.Core"
+            target.mkdir()
+            (target / "core.json").write_text('{"v": 1}', encoding="utf-8")
+            (target / "old.bit").write_bytes(b"OLD_BIT")
+            (target / "user_bios.bin").write_bytes(b"MY_BIOS")
+
+            source = root / "new_src"
+            (source / "extra").mkdir(parents=True)
+            (source / "core.json").write_text('{"v": 2}', encoding="utf-8")
+            (source / "new.bit").write_bytes(b"NEW_BIT")
+            (source / "extra" / "new_asset.bin").write_bytes(b"ASSET")
+
+            def _partial_fail(src: Path, dst: Path, **_kwargs) -> None:
+                # Simulate writing one new file + new dir before disk fills up
+                (Path(dst) / "extra").mkdir(exist_ok=True)
+                (Path(dst) / "extra" / "new_asset.bin").write_bytes(b"PARTIAL")
+                raise OSError("disk full")
+
+            with mock.patch("shutil.copytree", side_effect=_partial_fail):
+                with self.assertRaises(OSError):
+                    gu._replace_dir_atomically(source, target)
+
+            # Original bitstream, original core.json, and user BIOS are all intact; partial files cleaned up
+            self.assertEqual((target / "core.json").read_text(encoding="utf-8"), '{"v": 1}')
+            self.assertEqual((target / "old.bit").read_bytes(), b"OLD_BIT")
+            self.assertEqual((target / "user_bios.bin").read_bytes(), b"MY_BIOS")
+            self.assertFalse((target / "new.bit").exists())
+            self.assertFalse((target / "extra").exists())
+            self.assertFalse((root / ".tmp_backup_author.Core").exists())
+
 
 class BoxArtScraperTests(unittest.TestCase):
     @staticmethod

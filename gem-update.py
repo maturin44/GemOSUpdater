@@ -43,7 +43,7 @@ try:
 except ImportError:  # pragma: no cover - optional when running from source without Pillow
     _PIL_Image = None
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 DIRECTORY_URL = "https://cores.gamebub.net/"
 USER_AGENT = f"GemOSUpdater/{__version__} (+https://cores.gamebub.net/)"
@@ -971,27 +971,139 @@ def _resolve_extracted_core_root(staging_dir: Path, core_id: str) -> Path:
     return scored[0][0]
 
 
+_CORE_COPY_IGNORE_NAMES = {"__MACOSX", ".DS_Store"}
+
+
+def _is_ignored_core_entry(name: str) -> bool:
+    return name in _CORE_COPY_IGNORE_NAMES or name.startswith("._")
+
+
 def _replace_dir_atomically(source_root: Path, target_dir: Path) -> None:
-    """Replaces target_dir with source_root safely, restoring the previous directory on error."""
+    """Installs or updates target_dir from source_root with rollback on error.
+
+    When target_dir already exists, updates files in-place without deleting the
+    folder so user-placed BIOS/data files remain intact, while removing any
+    stale .bit bitstreams so renamed bitstreams never leave duplicates behind.
+    """
+    ignore_fn = shutil.ignore_patterns("__MACOSX", ".DS_Store", "._*")
     backup_dir = target_dir.parent / f".tmp_backup_{target_dir.name}"
     if backup_dir.exists():
         shutil.rmtree(backup_dir)
 
-    had_existing = target_dir.exists()
-    if had_existing:
+    if not target_dir.exists():
+        try:
+            shutil.copytree(source_root, target_dir, ignore=ignore_fn)
+        except Exception:
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+            raise
+        return
+
+    if not target_dir.is_dir():
         shutil.move(str(target_dir), str(backup_dir))
+        try:
+            shutil.copytree(source_root, target_dir, ignore=ignore_fn)
+        except Exception:
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+            if backup_dir.exists():
+                shutil.move(str(backup_dir), str(target_dir))
+            raise
+        else:
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        return
+
+    # Collect incoming relative file and directory paths from source_root (skipping ignored metadata)
+    incoming_files: list[Path] = []
+    incoming_dirs: list[Path] = []
+    for root_str, dirnames, filenames in os.walk(source_root):
+        dirnames[:] = [d for d in dirnames if not _is_ignored_core_entry(d)]
+        rel_dir = Path(root_str).relative_to(source_root)
+        if rel_dir != Path("."):
+            incoming_dirs.append(rel_dir)
+        for fname in filenames:
+            if _is_ignored_core_entry(fname):
+                continue
+            incoming_files.append(rel_dir / fname if rel_dir != Path(".") else Path(fname))
+
+    # Track pre-existing directories so rollback only removes directories created by this update
+    preexisting_dirs = {rel for rel in incoming_dirs if (target_dir / rel).is_dir()}
+
+    # Identify all existing .bit bitstreams in target_dir so renamed bitstreams never leave duplicates
+    stale_bit_rels: list[Path] = [
+        p.relative_to(target_dir)
+        for p in target_dir.rglob("*")
+        if not p.is_symlink() and p.is_file() and p.suffix.lower() == ".bit"
+    ]
+
+    backed_up: list[tuple[Path, Path]] = []
+    backed_up_set: set[Path] = set()
+
+    def _backup_entry(orig_path: Path) -> None:
+        if orig_path in backed_up_set or not os.path.lexists(orig_path):
+            return
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        bak_path = backup_dir / str(len(backed_up))
+        shutil.move(str(orig_path), str(bak_path))
+        backed_up.append((orig_path, bak_path))
+        backed_up_set.add(orig_path)
 
     try:
+        # 1. Remove/backup stale .bit files first
+        for rel in stale_bit_rels:
+            _backup_entry(target_dir / rel)
+
+        # 2. Backup existing non-dir entries that conflict with incoming subdirectories
+        for rel in incoming_dirs:
+            dst_dir = target_dir / rel
+            if os.path.lexists(dst_dir) and not dst_dir.is_dir():
+                _backup_entry(dst_dir)
+
+        # 3. Backup existing files/dirs that will be overwritten by incoming files
+        for rel in incoming_files:
+            dst_file = target_dir / rel
+            if os.path.lexists(dst_file):
+                _backup_entry(dst_file)
+
+        # 4. Overlay all new core files in-place into the existing folder
         shutil.copytree(
             source_root,
             target_dir,
-            ignore=shutil.ignore_patterns("__MACOSX", ".DS_Store", "._*"),
+            ignore=ignore_fn,
+            dirs_exist_ok=True,
         )
     except Exception:
-        if target_dir.exists():
-            shutil.rmtree(target_dir, ignore_errors=True)
-        if had_existing and backup_dir.exists():
-            shutil.move(str(backup_dir), str(target_dir))
+        # Remove any files written by this failed attempt
+        for rel in incoming_files:
+            dst_file = target_dir / rel
+            if os.path.lexists(dst_file) and (dst_file.is_file() or dst_file.is_symlink()):
+                try:
+                    dst_file.unlink()
+                except OSError:
+                    pass
+        # Prune any newly created empty directories bottom-up
+        for rel in sorted(incoming_dirs, key=lambda p: len(p.parts), reverse=True):
+            if rel in preexisting_dirs:
+                continue
+            dst_dir = target_dir / rel
+            if dst_dir.is_dir():
+                try:
+                    dst_dir.rmdir()
+                except OSError:
+                    pass
+        # Restore backed-up entries in reverse order (restores parent dirs before nested files)
+        for orig_path, bak_path in reversed(backed_up):
+            if os.path.lexists(bak_path):
+                orig_path.parent.mkdir(parents=True, exist_ok=True)
+                if os.path.lexists(orig_path):
+                    if orig_path.is_dir() and not orig_path.is_symlink():
+                        shutil.rmtree(orig_path, ignore_errors=True)
+                    else:
+                        orig_path.unlink(missing_ok=True)
+                shutil.move(str(bak_path), str(orig_path))
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
         raise
     else:
         if backup_dir.exists():

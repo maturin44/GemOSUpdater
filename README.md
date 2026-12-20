@@ -6,7 +6,7 @@ Point-and-click desktop updater for Game Bub FPGA cores, GemOS RAW box art scrap
 
 ---
 
-# GemOS Updater v1.3.0
+# GemOS Updater v1.3.1
 
 A lightweight, point-and-click desktop utility for managing **Game Bub** FPGA cores, scraping **GemOS** box art, and caching **GemOS** cheats directly onto your microSD card.
 
@@ -19,7 +19,7 @@ A lightweight, point-and-click desktop utility for managing **Game Bub** FPGA co
 ## Features
 
 - **Point-and-Click Core Manager:** Browse readable core cards with descriptions, version info, and last-updated dates; filter by **All**, **Update Ready**, **Not Installed**, **Up to Date**, or **Local Only**; or click **Select All Updates**.
-- **Clean Core Extraction:** Downloads core archives, keeps only the validated core folder (prioritizing the shallowest `cores/` folder containing `.bit` + `.json` files alongside any bundled BIOS/data files) into `./cores/<CoreId>/`, and discards source code, docs, or unrelated files.
+- **BIOS-Safe Clean Core Extraction:** Downloads core archives, keeps only the validated core folder (prioritizing the shallowest `cores/` folder containing `.bit` + `.json` files alongside any bundled data files) into `./cores/<CoreId>/`, and discards source code, docs, or unrelated files. When updating an already-installed core, updates files in-place and removes stale `.bit` bitstreams without deleting the core folder—preserving your existing BIOS files.
 - **High-Speed GemOS Box Art Scraper:**
   - **Entire SD Card or Selected Folders:** Scrape your entire microSD card in one click (automatically skipping `/art`, `/cores`, `/cheats`, `/saves`, `/bios`, `/system`, and hidden folders) or pick specific ROM folders.
   - **All 7 GemOS Systems Supported:** **GB** (`.gb`), **GBC** (`.gbc`), **GBA** (`.gba`), **NES** (`.nes`, `.fds`, `.nsf`), **SNES** (`.sfc`, `.smc`), **N64** (`.n64`, `.z64`, `.v64`), and **MegaDrive** (`.md`, `.gen`, and SEGA-header `.bin`).
